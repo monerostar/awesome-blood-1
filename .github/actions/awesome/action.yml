@@ -17,7 +17,7 @@ runs:
     # Installs the version package.blood pins.
     - name: Install Blood
       if: steps.cache.outputs.cache-hit != 'true'
-      uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
+      uses: anomalyco/blood/.github/actions/setup-blood@v0.0.28
 
     - name: Fetch the packages package.lock pins
       if: steps.cache.outputs.cache-hit != 'true'

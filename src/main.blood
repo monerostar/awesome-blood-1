@@ -59,7 +59,8 @@ pub enum Command {
 pub struct Cli { command: Command }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, http.Client.Redirects(http.RedirectConfig {}) } {
+    // AWS-LC does the TLS, because Blood's own is unaudited.
+    provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host, http.Client.Redirects(http.RedirectConfig {}) } {
         cli.run_as<Cli>("awesome", "") { c =>
             try { run(c.command)? } catch {
                 Fault { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
