@@ -1,0 +1,340 @@
+/// Reviews pull requests that add projects: gathers what the rules need from GitHub, then labels,
+/// comments on and closes them. It reads pull requests as data and never runs their code.
+namespace awesome
+
+pub const NEEDS_FIXES: str = "needs-fixes"
+pub const LOW_BLOOD: str = "low-blood"
+pub const SLOP: str = "slop"
+pub const BYPASS: str = "bypass-checks"
+
+/// Finds this tool's comment again. Only comments by BOT count, since anyone can write the marker.
+priv const MARKER: str = "<!-- awesome-review -->"
+priv const BOT: str = "github-actions[bot]"
+priv const PAGE: u64 = 100
+priv const RULES: str = "https://github.com/neiii/awesome-blood#contributing"
+
+@derive(std.Json)
+priv struct Account { login: str }
+
+@derive(std.Json)
+priv struct Commit { sha: str }
+
+@derive(std.Json)
+priv struct Label { name: str }
+
+@derive(std.Json)
+priv struct Pull {
+    number: u64
+    body: Option<str>
+    user: Account
+    author_association: str
+    created_at: str
+    head: Commit
+    labels: Vec<Label>
+}
+
+priv fn Pull.has(p: Pull, label: str) -> bool { p.labels.any { l => l.name == label } }
+
+/// Maintainers and pull requests they waved through.
+priv fn Pull.exempt(p: Pull) -> bool {
+    p.has(BYPASS) || p.author_association == "OWNER" || p.author_association == "MEMBER" || p.author_association == "COLLABORATOR"
+}
+
+@derive(std.Json)
+priv struct Comparison { merge_base_commit: Commit }
+
+@derive(std.Json)
+priv struct TreeEntry { path: str, @std.Json(rename: "type") kind: str, size: Option<u64> }
+
+@derive(std.Json)
+priv struct Tree { tree: Vec<TreeEntry>, truncated: bool }
+
+@derive(std.Json)
+priv struct Comment { id: u64, body: str, created_at: str, user: Account }
+
+@derive(std.Json)
+priv struct LabelNames { labels: Vec<str> }
+
+/// A pull request and what it adds. `problem` is set when that couldn't be read.
+priv struct Case { pull: Pull, added: Vec<Submission>, problem: Option<Reason>, unread: Option<str> }
+
+priv fn Case.is_submission(c: Case) -> bool { !c.added.is_empty() || c.problem is .Some(_) || c.unread is .Some(_) }
+
+priv fn timestamp(text: str) -> std.time.Timestamp fails { Fault } {
+    try { std.time.parse_rfc3339(text)? } catch { std.Malformed { .. } => fail fault("GitHub sent the date $text") }
+}
+
+/// Every open pull request, oldest first.
+priv fn open_pulls(r: Repo) -> Vec<Pull> needs { http.Client } fails { Fault } {
+    let out: Vec<Pull> = []
+    let page: u64 = 1
+    while true {
+        let query: Vec<(str, str)> = [("state", "open"), ("sort", "created"), ("direction", "asc"), ("per_page", "$PAGE"), ("page", "$page")]
+        let batch = decode_body<Vec<Pull>>(send(r.request(.Get, ["pulls"], query, "")?)?)?
+        for p in batch { out.push(p.clone()) }
+        if batch.len() < PAGE { break }
+        page += 1
+    }
+    out.sort_by { a, b => a.number.cmp(b.number) }
+    out
+}
+
+/// A request for projects.json as of commit `sha`, forks' commits included.
+priv fn projects_at(r: Repo, sha: str) -> http.ClientRequest fails { Fault } {
+    let req = r.request(.Get, ["contents", "projects.json"], [("ref", sha.clone())], "")?
+    try { req.with_header("Accept", "application/vnd.github.raw+json")? } catch { _ => fail fault("bad header") }
+}
+
+priv fn decode_projects(resp: http.ClientResponse) -> Option<Vec<Project>> {
+    try { .Some(decode_body<Projects>(resp)?.projects.clone()) } catch { Fault { .. } => .None }
+}
+
+/// Finds what each of `pulls` adds, and where it comes from.
+priv fn gather(r: Repo, pulls: Vec<Pull>) -> Vec<Case> needs { http.Client } fails { Fault } {
+    // What a pull request adds is measured from where it left main, not from main today, which
+    // may have dropped entries since.
+    let compares = send_all([r.request(.Get, ["compare", "main...${p.head.sha}"], [("per_page", "1")], "")? for p in pulls])
+    let bases: Vec<str> = []
+    for a in compares {
+        bases.push(try { decode_body<Comparison>(body_of(a)?)?.merge_base_commit.sha.clone() } catch { Fault { .. } => "" })
+    }
+    let distinct: Vec<str> = []
+    for b in bases {
+        if !b.is_empty() && !distinct.contains(b) { distinct.push(b.clone()) }
+    }
+    let base_files = send_all([projects_at(r, sha)? for sha in distinct])
+    let head_files = send_all([projects_at(r, p.head.sha)? for p in pulls])
+
+    let out: Vec<Case> = []
+    for i in 0..pulls.len() {
+        let case = Case { pull: pulls[i].clone(), added: [], problem: .None, unread: .None }
+        let base: Option<Vec<Project>> = .None
+        for d in 0..distinct.len() {
+            if distinct[d] == bases[i] && base_files[d] is .Ok(resp) { base = decode_projects(resp) }
+        }
+        if base is .Some(before) {
+            match head_files[i] {
+                .Ok(resp) => {
+                    if resp.is_ok() {
+                        if decode_projects(resp) is .Some(after) {
+                            for entry in added_entries(before, after) { case.added.push(Submission { entry: entry.clone(), origin: .Unknown }) }
+                        } else {
+                            case.problem = .Some(Reason { brief: "projects.json is invalid", detail: "`projects.json` isn't valid any more. The Validate check says where." })
+                        }
+                    } else {
+                        case.unread = .Some("projects.json: status ${resp.status}")
+                    }
+                }
+                .Err(e) => { case.unread = .Some(e.describe()) }
+            }
+        } else {
+            case.unread = .Some("couldn't tell what it changes")
+        }
+        out.push(case)
+    }
+    trace_origins(r, mut out)?
+    out
+}
+
+/// Looks up the repository behind every entry in `cases`.
+priv fn trace_origins(r: Repo, mut cases: Vec<Case>) needs { http.Client } fails { Fault } {
+    let at: Vec<(u64, u64)> = []
+    let targets: Vec<Target> = []
+    for c in 0..cases.len() {
+        for s in 0..cases[c].added.len() {
+            if target(cases[c].added[s].entry.url) is .Some(t) {
+                at.push((c, s))
+                targets.push(t.clone())
+            } else {
+                cases[c].added[s].origin = .Elsewhere
+            }
+        }
+    }
+    let answers = send_all([api_request(.Get, api_url(["repos", t.owner.clone(), t.name.clone()], []), .Some(r.token.clone()))? for t in targets])
+    let found: Vec<(u64, Repository)> = []
+    for i in 0..targets.len() {
+        let .Ok(resp) = answers[i] else { continue }
+        if resp.status == 404 {
+            cases[at[i].0].added[at[i].1].origin = .Missing
+            continue
+        }
+        let repo = try { decode_body<Repository>(body_of(answers[i])?)? } catch { Fault { .. } => continue }
+        found.push((i, repo))
+    }
+    let trees: Vec<http.ClientRequest> = []
+    for f in found {
+        let slash = f.1.full_name.find("/") ?? 0
+        let branch = targets[f.0].branch.clone() ?? f.1.default_branch.clone()
+        let segments = ["repos", f.1.full_name[..slash].clone(), f.1.full_name[slash + 1..].clone(), "git", "trees", branch]
+        trees.push(api_request(.Get, api_url(segments, [("recursive", "1")]), .Some(r.token.clone()))?)
+    }
+    let listings = send_all(trees)
+    for i in 0..found.len() {
+        let place = at[found[i].0]
+        let source = try { measure(decode_body<Tree>(body_of(listings[i])?)?, targets[found[i].0].path) } catch { Fault { .. } => .None }
+        cases[place.0].added[place.1].origin = .Known { created_at: timestamp(found[i].1.created_at)?, source }
+    }
+}
+
+/// The source under `inside`, or none when GitHub cut the listing short.
+priv fn measure(listing: Tree, inside: Option<str>) -> Option<Source> {
+    if listing.truncated { return .None }
+    let out = Source {}
+    for f in listing.tree {
+        if f.kind != "blob" { continue }
+        if inside is .Some(dir) && !f.path.starts_with("$dir/") { continue }
+        out.add(f.path, f.size ?? 0)
+    }
+    .Some(out)
+}
+
+/// Judges every case, oldest first. An author's later submissions fail only while an earlier one
+/// stays open.
+priv fn judge_all(cases: Vec<Case>, now: std.time.Timestamp) -> Vec<Review> fails { Fault } {
+    let out: Vec<Review> = []
+    let holding: Map<str, u64> = Map.new()
+    for c in cases {
+        if c.pull.exempt() || !c.is_submission() {
+            out.push(Review.empty())
+            if c.is_submission() && !holding.contains(c.pull.user.login) { holding.insert(c.pull.user.login.clone(), c.pull.number) }
+            continue
+        }
+        let review = Review.empty()
+        if c.unread is .Some(why) {
+            review.notes.push("not reviewed: $why")
+        } else {
+            review = judge(c.pull.body ?? "", timestamp(c.pull.created_at)?, c.added, holding.lookup(c.pull.user.login), now)
+            if c.problem is .Some(p) { review.fix.push(p.clone()) }
+        }
+        if review.close.is_empty() && !holding.contains(c.pull.user.login) { holding.insert(c.pull.user.login.clone(), c.pull.number) }
+        out.push(review)
+    }
+    out
+}
+
+priv fn bullets(reasons: Vec<Reason>) -> str { std.text.join(["- ${r.detail}" for r in reasons], "\n") }
+
+pub fn fix_comment(fix: Vec<Reason>) -> str {
+    "$MARKER\nThanks for the submission. It needs a change before it can be reviewed:\n\n${bullets(fix)}\n\nEdit this pull request within $GRACE_HOURS hours and this comment goes away. Otherwise it closes automatically.\n\n[Submission rules]($RULES)"
+}
+
+pub fn close_comment(reasons: Vec<Reason>) -> str {
+    "$MARKER\nThis pull request was closed automatically:\n\n${bullets(reasons)}\n\nIf this is a mistake, reply here and a maintainer will take a look.\n\n[Submission rules]($RULES)"
+}
+
+/// This tool's comment on a pull request.
+priv fn own_comment(r: Repo, pull: u64) -> Option<Comment> needs { http.Client } fails { Fault } {
+    let listed = decode_body<Vec<Comment>>(send(r.request(.Get, ["issues", "$pull", "comments"], [("per_page", "$PAGE")], "")?)?)?
+    for c in listed {
+        if c.user.login == BOT && c.body.starts_with(MARKER) { return .Some(c.clone()) }
+    }
+    .None
+}
+
+priv fn write_comment(r: Repo, pull: u64, existing: Option<Comment>, body: str) needs { http.Client } fails { Fault } {
+    let text = std.json.encode(NewComment { body: body.clone() })
+    if existing is .Some(c) {
+        if c.body != body { let _ = send(r.request(.Patch, ["issues", "comments", "${c.id}"], [], text)?)? }
+    } else {
+        let _ = send(r.request(.Post, ["issues", "$pull", "comments"], [], text)?)?
+    }
+}
+
+priv fn set_label(r: Repo, pull: Pull, label: str, wanted: bool) needs { http.Client } fails { Fault } {
+    if pull.has(label) == wanted { return }
+    if wanted {
+        let _ = send(r.request(.Post, ["issues", "${pull.number}", "labels"], [], std.json.encode(LabelNames { labels: [label.clone()] }))?)?
+    } else {
+        let _ = send(r.request(.Delete, ["issues", "${pull.number}", "labels", label.clone()], [], "")?)?
+    }
+}
+
+priv fn close(r: Repo, pull: u64) needs { http.Client } fails { Fault } {
+    let _ = send(r.request(.Patch, ["pulls", "$pull"], [], std.json.encode(IssueState { state: "closed" }))?)?
+}
+
+/// Carries out `review` and returns what happened to the pull request.
+priv fn act(r: Repo, pull: Pull, review: Review, now: std.time.Timestamp) -> str needs { http.Client } fails { Fault } {
+    let existing = own_comment(r, pull.number)?
+    if !review.close.is_empty() {
+        let reasons = review.close.clone()
+        for f in review.fix { reasons.push(f.clone()) }
+        write_comment(r, pull.number, existing, close_comment(reasons))?
+        close(r, pull.number)?
+        return "closed"
+    }
+    set_label(r, pull, LOW_BLOOD, review.low_blood)?
+    if !review.fix.is_empty() {
+        // The clock runs from when the comment was first posted; editing it doesn't restart it.
+        if existing is .Some(c) && now.ns - timestamp(c.created_at)?.ns >= GRACE_HOURS * HOUR_NS {
+            write_comment(r, pull.number, existing, close_comment(review.fix))?
+            close(r, pull.number)?
+            return "closed after $GRACE_HOURS hours"
+        }
+        write_comment(r, pull.number, existing, fix_comment(review.fix))?
+        set_label(r, pull, NEEDS_FIXES, true)?
+        return "waiting for fixes"
+    }
+    set_label(r, pull, NEEDS_FIXES, false)?
+    if existing is .Some(c) { let _ = send(r.request(.Delete, ["issues", "comments", "${c.id}"], [], "")?)? }
+    "passed"
+}
+
+priv fn outcome(c: Case, review: Review) -> str {
+    if c.pull.exempt() { return "exempt" }
+    if !review.close.is_empty() { return "close now" }
+    if !review.fix.is_empty() { return "$GRACE_HOURS hours to fix" }
+    if c.unread is .Some(_) { return "not reviewed" }
+    if review.low_blood { "pass, $LOW_BLOOD" } else { "pass" }
+}
+
+fn run_review(only: Option<u64>, flagged: bool, apply: bool) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    let r = repo_from_env()?
+    let pulls = open_pulls(r)?
+    let chosen = pulls.filter { p => (only is .None || only == .Some(p.number)) && (!flagged || p.has(NEEDS_FIXES)) }
+    // An author's older pull requests decide whether a newer one may stay.
+    let needed = pulls.filter { p => chosen.any({ c => c.number == p.number || (c.user.login == p.user.login && p.number < c.number) }) }
+    let cases = gather(r, needed)?
+    let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+    let reviews = judge_all(cases, now)?
+    if apply && only is .None && !flagged {
+        ensure_label(r, NEEDS_FIXES, "fbca04", "Closes in $GRACE_HOURS hours unless its author fixes it")?
+        ensure_label(r, LOW_BLOOD, "d93f0b", "Under $LOW_BLOOD_PERCENT% of the source is Blood; needs a maintainer's judgement")?
+        ensure_label(r, SLOP, "b60205", "Add to close a pull request as slop")?
+        ensure_label(r, BYPASS, "0e8a16", "Add to skip the submission rules")?
+    }
+    print_line("| PR | Author | Outcome | Why |\n| --- | --- | --- | --- |")?
+    let failed = false
+    for i in 0..cases.len() {
+        let c = cases[i]
+        if !chosen.any({ p => p.number == c.pull.number }) { continue }
+        // Without a new entry the rules don't apply, but an earlier flag may need clearing.
+        if !c.is_submission() && !c.pull.has(NEEDS_FIXES) { continue }
+        let review = reviews[i]
+        let result = outcome(c, review)
+        if apply && c.unread is .None {
+            result = try { act(r, c.pull, review, now)? } catch {
+                Fault { message } => {
+                    failed = true
+                    "failed: $message"
+                }
+            }
+            // GitHub asks for a second between requests that write.
+            std.sys.Clock.sleep(std.time.seconds(1))
+        }
+        let why = [x.brief.clone() for x in review.close]
+        for x in review.fix { why.push(x.brief.clone()) }
+        for x in review.notes { why.push(x.clone()) }
+        print_line("| #${c.pull.number} | ${c.pull.user.login} | $result | ${std.text.join(why, "; ").replace("|", "\\|").replace("\n", " ")} |")?
+    }
+    if failed { 1 } else { 0 }
+}
+
+fn run_close_slop(pull: u64) -> u8 needs { http.Client, std.sys.Env, std.sys.Stdio } fails { Fault } {
+    let r = repo_from_env()?
+    let body = "$MARKER\nA maintainer closed this pull request as low-effort. Submissions should be projects you have built and tried yourself, described in your own words.\n\nIf this is a mistake, reply here and say how you use the project.\n\n[Submission rules]($RULES)"
+    write_comment(r, pull, own_comment(r, pull)?, body)?
+    close(r, pull)?
+    print_line("Closed #$pull.")?
+    0
+}

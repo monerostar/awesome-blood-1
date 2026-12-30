@@ -1,0 +1,179 @@
+/// The rules a submission has to meet, judged from facts already gathered: nothing here talks to
+/// GitHub. `review.blood` gathers the facts and acts on the result.
+namespace awesome
+
+pub const MIN_AGE_DAYS: i64 = 5
+/// Programs and libraries with a smaller share of Blood than this are closed.
+pub const MIN_BLOOD_PERCENT: u64 = 25
+/// Below this share they are labelled for a maintainer to judge.
+pub const LOW_BLOOD_PERCENT: u64 = 50
+pub const GRACE_HOURS: i64 = 24
+
+pub const HOUR_NS: i64 = 3_600_000_000_000
+
+/// Pull requests opened before this were written against the previous template.
+priv const TEMPLATE_FROM: str = "2027-01-01T00:00:00Z"
+
+/// The boxes of `.github/pull_request_template.md`; a test keeps the two the same.
+pub const BOX_DATA: str = "I edited `projects.json`, not the generated `README.md`."
+pub const BOX_USE: str = "I made this project, or I use it myself."
+pub const BOX_TRAP: str = "Leave this box empty. Ticking it means I didn't read this list."
+
+/// Source files counted against Blood. Markup and styles are left out, because they are mostly
+/// project pages and test documents. Spaces on both ends let whole words be searched for.
+priv const OTHER_CODE: str = " astro c cc cjs cpp cs dart el ex go h hpp java jl js jsx kt lua m metal mjs ml mm nim php ps1 py rb rs sh svelte swift ts tsx vue wgsl zig "
+/// Directories that hold other people's code or build output.
+priv const NOT_OURS: str = " node_modules vendor third_party dist build "
+
+/// One thing wrong with a submission: `brief` for reports, `detail` for its author.
+@derive(Eq, Show)
+pub struct Reason { pub brief: str, pub detail: str }
+
+/// Bytes of source in a repository.
+@derive(Copy, Eq, Show)
+pub struct Source { pub blood: u64 = 0, pub other: u64 = 0 }
+
+/// Counts the file at `path`, if it is source.
+pub fn Source.add(mut s: Source, path: str, size: u64) {
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 {
+        if NOT_OURS.contains(" ${parts[i]} ") { return }
+    }
+    let name = std.text.lower(parts[parts.len() - 1])
+    if name.contains(".min.") { return }
+    let pieces = name.split(".")
+    if pieces.len() < 2 { return }
+    let extension = pieces[pieces.len() - 1].clone()
+    if extension == "blood" {
+        s.blood += size
+        return
+    }
+    if OTHER_CODE.contains(" $extension ") { s.other += size }
+}
+
+pub fn Source.percent(s: Source) -> u64 {
+    let total = s.blood + s.other
+    if total == 0 { 0 } else { s.blood * 100 / total }
+}
+
+/// What is known about the GitHub repository behind an entry.
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    /// The link doesn't point at GitHub.
+    Elsewhere
+    /// GitHub has no public repository there.
+    Missing
+    /// GitHub didn't answer, which says nothing about the project.
+    Unknown
+    Known { created_at: std.time.Timestamp, source: Option<Source> }
+}
+
+/// An entry a pull request adds, with where it comes from.
+pub struct Submission { pub entry: Project, pub origin: Origin }
+
+/// What the rules make of a pull request.
+@derive(Eq, Show)
+pub struct Review {
+    /// Reasons to close it now.
+    pub close: Vec<Reason>
+    /// Things its author can still fix by editing it.
+    pub fix: Vec<Reason>
+    /// Facts for a maintainer, which don't count against it.
+    pub notes: Vec<str>
+    pub low_blood: bool
+}
+
+pub fn Review.empty() -> Review { Review { close: [], fix: [], notes: [], low_blood: false } }
+
+/// Whether `body` has a line with a box in front of `text`, ticked or not as asked.
+priv fn has_box(body: str, text: str, ticked: bool) -> bool {
+    for line in body.lines() {
+        let entry = line.trim()
+        if !entry.ends_with(text) { continue }
+        let mark = entry[..entry.len() - text.len()].trim()
+        let is_ticked = mark == "- [x]" || mark == "- [X]" || mark == "* [x]" || mark == "* [X]"
+        let is_empty = mark == "- [ ]" || mark == "* [ ]"
+        if (ticked && is_ticked) || (!ticked && is_empty) { return true }
+    }
+    false
+}
+
+/// What is wrong with the checklist in `body`, if anything.
+pub fn checklist_problem(body: str, opened: std.time.Timestamp) -> Option<Reason> {
+    let since = std.time.parse_rfc3339(TEMPLATE_FROM) ?? std.time.Timestamp { ns: 0 }
+    if opened.ns < since.ns && has_box(body, BOX_DATA, true) { return .None }
+    if has_box(body, BOX_TRAP, false) && has_box(body, BOX_DATA, true) && has_box(body, BOX_USE, true) { return .None }
+    let brief = if has_box(body, BOX_TRAP, true) {
+        "ticked the box that must stay empty"
+    } else if body.contains("- [") {
+        "checklist incomplete or reworded"
+    } else {
+        "no checklist"
+    }
+    .Some(Reason {
+        brief: brief.clone()
+        detail: "The description needs this checklist, filled in as it says ($brief):\n\n  ```md\n  - [ ] $BOX_DATA\n  - [ ] $BOX_USE\n  - [ ] $BOX_TRAP\n  ```"
+    })
+}
+
+/// `t` as `2027-01-03 15:04 UTC`, rounded up to the minute.
+priv fn minute(t: std.time.Timestamp) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: t.ns + 59_999_999_999 })
+    "${text[..10]} ${text[11..16]} UTC"
+}
+
+/// Judges a pull request that adds `added`. `older` is another open submission by its author.
+pub fn judge(body: str, opened: std.time.Timestamp, added: Vec<Submission>, older: Option<u64>, now: std.time.Timestamp) -> Review {
+    let out = Review.empty()
+    if older is .Some(number) {
+        out.close.push(Reason { brief: "author already has #$number open", detail: "You already have #$number open. Please submit one project at a time." })
+    }
+    if checklist_problem(body, opened) is .Some(reason) { out.fix.push(reason.clone()) }
+    if added.len() > 1 {
+        out.fix.push(Reason { brief: "${added.len()} projects", detail: "It adds ${added.len()} projects. Please keep one and submit the others later, one at a time." })
+    }
+    for s in added {
+        let name = "`${s.entry.name.replace("`", "")}`"
+        match s.origin {
+            .Elsewhere => out.notes.push("$name is not on GitHub; check it by hand")
+            .Unknown => out.notes.push("GitHub didn't answer for $name; check it by hand")
+            .Missing => out.fix.push(Reason { brief: "$name: no public repository", detail: "The link for $name doesn't lead to a public repository." })
+            .Known { created_at, source } => {
+                let ready = std.time.Timestamp { ns: created_at.ns + MIN_AGE_DAYS * 24 * HOUR_NS }
+                if now.ns < ready.ns {
+                    let hours = (now.ns - created_at.ns) / HOUR_NS
+                    let old = if hours < 48 { "$hours hours" } else { "${hours / 24} days" }
+                    out.close.push(Reason {
+                        brief: "$name: $old old"
+                        detail: "The repository for $name is $old old, and projects need to be at least $MIN_AGE_DAYS days old. You can submit it again from ${minute(ready)}."
+                    })
+                }
+                // The other categories hold editor plugins, installers and writing.
+                if s.entry.category == "Programs" || s.entry.category == "Libraries" {
+                    if source is .Some(code) {
+                        let share = code.percent()
+                        if share < MIN_BLOOD_PERCENT {
+                            out.close.push(Reason {
+                                brief: "$name: $share% Blood"
+                                detail: "$share% of the source code in $name is Blood, by size. Programs and libraries need at least $MIN_BLOOD_PERCENT%."
+                            })
+                        } else if share < LOW_BLOOD_PERCENT {
+                            out.low_blood = true
+                            out.notes.push("$name: $share% Blood")
+                        }
+                    } else {
+                        out.notes.push("couldn't measure how much of $name is Blood")
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The entries in `head` whose URL `base` doesn't have. An entry that only changed its URL is an
+/// edit, but one that shares its name with a project still listed is a new project.
+pub fn added_entries(base: Vec<Project>, head: Vec<Project>) -> Vec<Project> {
+    let gone = base.filter { b => !head.any({ h => h.url == b.url }) }
+    head.filter { h => !base.any({ b => b.url == h.url }) && !gone.any({ g => g.name == h.name }) }
+}

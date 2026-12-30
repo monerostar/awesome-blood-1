@@ -34,6 +34,16 @@ priv fn compare_keys(a: SortKey, b: SortKey) -> Ordering {
     a.name.cmp(b.name)
 }
 
+priv fn sort_key(p: std.json.Value, categories: Vec<str>, subcategories: Vec<str>) -> SortKey {
+    let name = text_at(p, "name")
+    SortKey {
+        category: rank(categories, text_at(p, "category"))
+        subcategory: rank(subcategories, text_at(p, "subcategory"))
+        folded: std.text.lower(name)
+        name
+    }
+}
+
 /// `text`, the contents of projects.json, with its projects in order. It works on JSON values
 /// rather than structs, so fields this tool doesn't know about survive the rewrite.
 pub fn sorted_projects(text: str, schema: std.json.Value) -> str fails { Fault } {
@@ -52,14 +62,7 @@ pub fn sorted_projects(text: str, schema: std.json.Value) -> str fails { Fault }
         found = true
         let keyed: Vec<(SortKey, std.json.Value)> = []
         for p in items {
-            let name = text_at(p, "name")
-            let key = SortKey {
-                category: rank(categories, text_at(p, "category"))
-                subcategory: rank(subcategories, text_at(p, "subcategory"))
-                folded: std.text.lower(name)
-                name
-            }
-            keyed.push((key, p.clone()))
+            keyed.push((sort_key(p, categories, subcategories), p.clone()))
         }
         keyed.sort_by { a, b => compare_keys(a.0, b.0) }
         out.push("projects", json_list([k.1.clone() for k in keyed]))
@@ -69,7 +72,49 @@ pub fn sorted_projects(text: str, schema: std.json.Value) -> str fails { Fault }
     "$pretty\n"
 }
 
-fn run_sort(check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+/// For each entry of `document` that is out of order, where to move it. It keeps the longest run of
+/// entries already in order, so one misplaced entry is reported alone, not with all it displaced.
+pub fn misplaced(document: std.json.Value, schema: std.json.Value) -> Vec<str> {
+    let categories = enum_order(schema, "category")
+    let subcategories = enum_order(schema, "subcategory")
+    let items = document.get("projects") ?? return []
+    let keys = [sort_key(p, categories, subcategories) for p in elements(items) ?? []]
+    let n = keys.len()
+    // best[i] is the length of the longest ordered run that ends at i, and before[i] its previous entry.
+    let best: Vec<u64> = []
+    let before: Vec<u64> = []
+    let last = n
+    for i in 0..n {
+        let length: u64 = 1
+        let previous = n
+        for j in 0..i {
+            if best[j] + 1 > length && !(compare_keys(keys[j], keys[i]) is .Greater) {
+                length = best[j] + 1
+                previous = j
+            }
+        }
+        best.push(length)
+        before.push(previous)
+        if last == n || length > best[last] { last = i }
+    }
+    let kept: Set<u64> = Set.new()
+    while last < n {
+        let _ = kept.insert(last)
+        last = before[last]
+    }
+    let order = [i for i in 0..n]
+    order.sort_by { a, b => compare_keys(keys[a], keys[b]) }
+    let out: Vec<str> = []
+    for at in 0..n {
+        let i = order[at]
+        if kept.contains(i) { continue }
+        let place = if at == 0 { "first" } else { "right after `${keys[order[at - 1]].name}`" }
+        out.push("Move `${keys[i].name}` so it comes $place.".replace("\n", " "))
+    }
+    out
+}
+
+fn run_sort(check: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Fault } {
     let path = in_root("projects.json")
     let current = read_file(path)?
     let expected = sorted_projects(current, read_json("projects.schema.json")?)?
@@ -78,7 +123,12 @@ fn run_sort(check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault
         return 0
     }
     if check {
-        std.sys.Stdio.eprintln("projects.json is not sorted. Run:\n\n    blood run awesome.main -- sort")
+        // GitHub shows lines with this prefix on the pull request itself.
+        let prefix = if std.sys.Env.var("GITHUB_ACTIONS") == .Some("true") { "::error file=projects.json::" } else { "" }
+        let moves = misplaced(read_json("projects.json")?, read_json("projects.schema.json")?)
+        for m in moves { std.sys.Stdio.eprintln("$prefix$m") }
+        if moves.is_empty() { std.sys.Stdio.eprintln("${prefix}The order is right, but the formatting isn't: use two spaces per level, as the other entries do.") }
+        std.sys.Stdio.eprintln("Entries are sorted by category, subcategory, then name. With Blood installed, this fixes it:\n\n    blood run awesome.main -- sort")
         return 1
     }
     write_file(path, std.bytes.of_str(expected))?

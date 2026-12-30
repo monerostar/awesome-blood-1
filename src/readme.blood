@@ -37,7 +37,7 @@ priv fn star_tiers() -> [StarTier; 4] {
 }
 
 @derive(std.Json)
-priv struct Projects { projects: Vec<Project> }
+pub struct Projects { pub projects: Vec<Project> }
 
 @derive(std.Json)
 pub struct Project {

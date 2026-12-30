@@ -1,0 +1,89 @@
+namespace awesome
+
+const DAY: i64 = 86_400_000_000_000
+
+fn now() -> std.time.Timestamp { std.time.parse_rfc3339("2027-01-10T12:00:00Z") ?? std.time.Timestamp { ns: 0 } }
+
+fn days_ago(n: i64) -> std.time.Timestamp { std.time.Timestamp { ns: now().ns - n * DAY } }
+
+fn filled() -> str { "Adds a thing.\r\n\r\n- [x] $BOX_DATA\r\n- [X] $BOX_USE\r\n- [ ] $BOX_TRAP\r\n" }
+
+fn entry(name: str, category: str) -> Project {
+    Project { name: name.clone(), category: category.clone(), subcategory: .None, url: "https://github.com/ada/$name", description: "A thing.", image: .None }
+}
+
+fn from(category: str, age: i64, blood: u64) -> Submission {
+    Submission { entry: entry("engine", category), origin: .Known { created_at: days_ago(age), source: .Some(Source { blood, other: 100 - blood }) } }
+}
+
+test "a good submission passes" {
+    assert judge(filled(), now(), [from("Programs", 5, 50)], .None, now()) == Review.empty()
+}
+
+test "the checklist must be filled in as it says" {
+    assert checklist_problem(filled(), now()) is .None
+    for body in ["", "- [x] I did everything", filled().replace("[X]", "[ ]"), filled().replace("[ ]", "[x]"), filled().replace("- [ ] $BOX_TRAP", "")] {
+        assert checklist_problem(body, now()) is .Some(_)
+    }
+}
+
+test "pull requests from before this template need only the box both share" {
+    let before = std.time.parse_rfc3339("2026-12-30T00:00:00Z")?
+    assert checklist_problem("- [x] $BOX_DATA\n- [ ] I validated and sorted the project data.", before) is .None
+    assert checklist_problem("Adds a thing.", before) is .Some(_)
+}
+
+test "the template holds the boxes the rules look for" {
+    provide { std.sys.Host } {
+        let text = read_file(in_root(".github/pull_request_template.md"))?
+        for box in [BOX_DATA, BOX_USE, BOX_TRAP] { assert text.contains("- [ ] $box\n") }
+        assert checklist_problem(text, now()) is .Some(_)
+    }
+}
+
+test "young repositories are closed with the time they can come back" {
+    let review = judge(filled(), now(), [from("Resources", 4, 0)], .None, now())
+    assert review.close.len() == 1
+    assert review.close[0].detail.contains("from 2027-01-11 12:00 UTC")
+    assert review.fix.is_empty()
+}
+
+test "programs and libraries need Blood; the other categories don't" {
+    assert judge(filled(), now(), [from("Programs", 9, 24)], .None, now()).close.len() == 1
+    let low = judge(filled(), now(), [from("Libraries", 9, 25)], .None, now())
+    assert low.close.is_empty() && low.low_blood
+    assert judge(filled(), now(), [from("Tooling", 9, 0)], .None, now()) == Review.empty()
+}
+
+test "what couldn't be measured never closes a pull request" {
+    let unmeasured = Submission { entry: entry("a", "Programs"), origin: .Known { created_at: days_ago(9), source: .None } }
+    for s in [unmeasured, Submission { entry: entry("b", "Programs"), origin: .Unknown }, Submission { entry: entry("c", "Programs"), origin: .Elsewhere }] {
+        let review = judge(filled(), now(), [s.clone()], .None, now())
+        assert review.close.is_empty() && review.fix.is_empty() && review.notes.len() == 1
+    }
+}
+
+test "one project per pull request, and one pull request per author" {
+    let good = from("Programs", 9, 90)
+    assert judge(filled(), now(), [good.clone(), good.clone()], .None, now()).fix.len() == 1
+    assert judge(filled(), now(), [good.clone()], .Some(7), now()).close.len() == 1
+}
+
+test "source counts leave out other people's code, markup and build output" {
+    let s = Source {}
+    s.add("src/main.blood", 30)
+    s.add("tools/run.PY", 10)
+    for path in ["web/node_modules/a/index.js", "vendor/x.c", "docs/index.html", "site/app.min.js", "README.md", "LICENSE"] { s.add(path, 1000) }
+    assert s == Source { blood: 30, other: 10 }
+    assert s.percent() == 75
+    assert Source {}.percent() == 0
+}
+
+test "only new projects count as submissions" {
+    let base: Vec<Project> = [entry("clot", "Programs"), entry("vein", "Programs")]
+    let moved = Project { name: "clot", category: "Programs", subcategory: .None, url: "https://github.com/eve/clot", description: "", image: .None }
+    // The same name beside the listed one is new; in its place it is an edit.
+    assert added_entries(base, [base[0].clone(), moved.clone(), base[1].clone()]).len() == 1
+    assert added_entries(base, [moved.clone(), base[1].clone()]).is_empty()
+    assert added_entries(base, base).is_empty()
+}

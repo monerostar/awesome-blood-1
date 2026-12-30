@@ -1,5 +1,5 @@
 /// Maintains awesome-blood: generates the README and its activity charts, sorts and validates the
-/// project list, and discovers repositories that use Blood.
+/// project list, reviews submissions, and discovers repositories that use Blood.
 namespace awesome
 
 /// What stopped a command, as the message to print.
@@ -52,6 +52,20 @@ pub enum Command {
         @cli.Command(positional: true, help: "The branch it will merge into")
         base: str,
     },
+    @cli.Command(help: "Check open pull requests against the submission rules; changes nothing without --apply")
+    Review {
+        @cli.Command(value_name: "NUMBER", help: "Review only this pull request")
+        pull: Option<u64>,
+        @cli.Command(help: "Review only pull requests already waiting for their author to fix something")
+        flagged: bool,
+        @cli.Command(help: "Label, comment on and close pull requests instead of only reporting")
+        apply: bool,
+    },
+    @cli.Command(help: "Close a pull request a maintainer labelled as slop")
+    CloseSlop {
+        @cli.Command(positional: true, help: "The pull request's number")
+        pull: u64,
+    },
 }
 
 /// Maintains awesome-blood.
@@ -79,5 +93,7 @@ fn run(command: Command) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, 
         .ReportLinks { body, exit_code } => run_report_issue("broken-links", "Broken links", body, broken_links(exit_code)?)?
         .Publish => run_publish()?
         .CheckReadmeUntouched { base } => run_check_readme_untouched(base)?
+        .Review { pull, flagged, apply } => run_review(pull, flagged, apply)?
+        .CloseSlop { pull } => run_close_slop(pull)?
     }
 }

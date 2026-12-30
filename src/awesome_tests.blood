@@ -143,7 +143,7 @@ test "rate limits wait at least the backoff and at most two minutes" {
 }
 
 test "the discovery report lists users first and escapes cells" {
-    let repo = Repository { full_name: "ada/engine", html_url: "https://github.com/ada/engine", description: .Some("a|b\nc"), stargazers_count: 5, archived: false, fork: false, default_branch: "main", pushed_at: .Some("2026-12-29T00:00:00Z") }
+    let repo = Repository { full_name: "ada/engine", html_url: "https://github.com/ada/engine", description: .Some("a|b\nc"), stargazers_count: 5, archived: false, fork: false, default_branch: "main", created_at: "2026-12-12T00:00:00Z", pushed_at: .Some("2026-12-29T00:00:00Z") }
     let report = render_report([Candidate { repo, matches: [Match { label: "Blood package", uses_blood: true, files: [] }] }], ["Blood source"])
     assert report.contains("These searches failed: Blood source.")
     assert report.contains("## Uses Blood (1)")
@@ -166,4 +166,11 @@ test "long lists of requests are sent in small batches and answered in order" {
         assert answers[20].is_err()
         assert http.ClientStubCtrl.request_count() == 22
     }
+}
+
+test "a misplaced entry is named with the one it follows" {
+    let schema = json(r#"{"$defs":{"project":{"properties":{"category":{"enum":["Programs","Libraries"]},"subcategory":{"enum":[]}}}}}"#)
+    assert misplaced(json(r#"{"projects":[{"name":"Ant","category":"Programs"},{"name":"bee","category":"Programs"},{"name":"Asp","category":"Libraries"}]}"#), schema).is_empty()
+    assert misplaced(json(r#"{"projects":[{"name":"zed","category":"Programs"},{"name":"Ant","category":"Programs"},{"name":"bee","category":"Programs"},{"name":"Asp","category":"Libraries"}]}"#), schema) == ["Move `zed` so it comes right after `bee`."]
+    assert misplaced(json(r#"{"projects":[{"name":"bee","category":"Programs"},{"name":"Cat","category":"Programs"},{"name":"ant","category":"Programs"}]}"#), schema) == ["Move `ant` so it comes first."]
 }

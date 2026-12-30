@@ -1,0 +1,107 @@
+namespace awesome
+
+const API_ROOT: str = "https://api.github.com/repos/ada/list"
+
+struct World {
+    body: str
+    /// Labels on the pull request, as JSON.
+    labels: str = "[]"
+    association: str = "NONE"
+    comments: str = "[]"
+    created_at: str = "2026-12-12T00:00:00Z"
+    repo_status: u16 = 200
+}
+
+fn done() -> str { "- [x] $BOX_DATA\\n- [x] $BOX_USE\\n- [ ] $BOX_TRAP" }
+
+fn entry_json(name: str) -> str { "{\"name\":\"$name\",\"category\":\"Programs\",\"url\":\"https://github.com/eve/$name\",\"description\":\"d\"}" }
+
+/// Runs `command` against a stubbed GitHub with pull request 5 open, and returns the requests that
+/// write, after its exit code.
+priv fn writes(w: World, apply: bool, slop: bool) -> Vec<str> {
+    let env = std.sys.EnvMap.from([("GH_TOKEN", "secret"), ("GH_REPO", "ada/list")]) ?? std.sys.EnvMap.empty()
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Env.Fixed(move env) } {
+        let pull = "{\"number\":5,\"body\":\"${w.body}\",\"user\":{\"login\":\"eve\"},\"author_association\":\"${w.association}\",\"created_at\":\"2027-01-02T00:00:00Z\",\"head\":{\"sha\":\"head\"},\"labels\":${w.labels}}"
+        http.ClientStubCtrl.on_get("/repos/ada/list/pulls", 200, "[$pull]")
+        http.ClientStubCtrl.on_get("/repos/ada/list/compare/main...head", 200, "{\"merge_base_commit\":{\"sha\":\"base\"}}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/repos/ada/list/contents/projects.json?ref=base" }, 200, "{\"projects\":[]}")
+        http.ClientStubCtrl.on(.Get, .Target { target: "/repos/ada/list/contents/projects.json?ref=head" }, 200, "{\"projects\":[${entry_json("app")}]}")
+        http.ClientStubCtrl.on_get("/repos/eve/app", w.repo_status, "{\"full_name\":\"eve/app\",\"html_url\":\"\",\"stargazers_count\":0,\"archived\":false,\"fork\":false,\"default_branch\":\"main\",\"created_at\":\"${w.created_at}\"}")
+        http.ClientStubCtrl.on_get("/repos/eve/app/git/trees/main", 200, r#"{"truncated":false,"tree":[{"path":"a.blood","type":"blob","size":9}]}"#)
+        http.ClientStubCtrl.on_get("/repos/ada/list/issues/5/comments", 200, w.comments)
+        http.ClientStubCtrl.on_post("/repos/ada/list/issues/5/comments", 201, "{}")
+        http.ClientStubCtrl.on_post("/repos/ada/list/issues/5/labels", 200, "[]")
+        http.ClientStubCtrl.on_delete("/repos/ada/list/issues/5/labels/needs-fixes", 200, "[]")
+        http.ClientStubCtrl.on_patch("/repos/ada/list/issues/comments/9", 200, "{}")
+        http.ClientStubCtrl.on_delete("/repos/ada/list/issues/comments/9", 204, "")
+        http.ClientStubCtrl.on_patch("/repos/ada/list/pulls/5", 200, "{}")
+        let status = if slop { run_close_slop(5) ?? 9 } else { run_review(.Some(5), false, apply) ?? 9 }
+        let out: Vec<str> = ["$status"]
+        for r in http.ClientStubCtrl.requests() {
+            if !(r.method is .Get) { out.push("${r.method} ${r.url.replace(API_ROOT, "")}") }
+        }
+        out
+    }
+}
+
+/// The fixed clock's time moved by `hours`, as GitHub writes it.
+fn hours_from_now(hours: i64) -> str {
+    provide { std.sys.Clock.Fixed } {
+        std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns + hours * HOUR_NS })
+    }
+}
+
+fn comment(login: str, hours: i64) -> str {
+    "[{\"id\":9,\"body\":\"<!-- awesome-review -->\\nold\",\"created_at\":\"${hours_from_now(hours)}\",\"user\":{\"login\":\"$login\"}}]"
+}
+
+fn old() -> str { hours_from_now(-24 * 30) }
+
+const FLAG: str = r#"[{"name":"needs-fixes"}]"#
+
+test "without --apply a review writes nothing" {
+    assert writes(World { body: "", created_at: hours_from_now(-1) }, false, false) == ["0"]
+}
+
+test "a young repository is closed with a comment" {
+    assert writes(World { body: done(), created_at: hours_from_now(-1) }, true, false) == ["0", "Method.Post /issues/5/comments", "Method.Patch /pulls/5"]
+}
+
+test "a good submission is left alone" {
+    assert writes(World { body: done(), created_at: old() }, true, false) == ["0"]
+}
+
+test "a missing checklist gets a comment and a label first" {
+    assert writes(World { body: "", created_at: old() }, true, false) == ["0", "Method.Post /issues/5/comments", "Method.Post /issues/5/labels"]
+}
+
+test "it closes once a day has passed, and not before" {
+    let waiting = writes(World { body: "", created_at: old(), labels: FLAG, comments: comment("github-actions[bot]", -23) }, true, false)
+    assert waiting == ["0", "Method.Patch /issues/comments/9"]
+    let late = writes(World { body: "", created_at: old(), labels: FLAG, comments: comment("github-actions[bot]", -24) }, true, false)
+    assert late == ["0", "Method.Patch /issues/comments/9", "Method.Patch /pulls/5"]
+}
+
+test "someone else's comment with the marker doesn't start the clock" {
+    let made = writes(World { body: "", created_at: old(), labels: FLAG, comments: comment("eve", -48) }, true, false)
+    assert made == ["0", "Method.Post /issues/5/comments"]
+}
+
+test "fixing it clears the label and the comment, as does the bypass label" {
+    let cleared = ["0", "Method.Delete /issues/5/labels/needs-fixes", "Method.Delete /issues/comments/9"]
+    let comments = comment("github-actions[bot]", -1)
+    assert writes(World { body: done(), created_at: old(), labels: FLAG, comments: comments.clone() }, true, false) == cleared
+    assert writes(World { body: "", labels: r#"[{"name":"needs-fixes"},{"name":"bypass-checks"}]"#, comments }, true, false) == cleared
+}
+
+test "maintainers are exempt" {
+    assert writes(World { body: "", association: "OWNER", created_at: hours_from_now(-1) }, true, false) == ["0"]
+}
+
+test "GitHub failing to answer closes nothing" {
+    assert writes(World { body: done(), repo_status: 500 }, true, false) == ["0"]
+}
+
+test "slop is closed with a comment" {
+    assert writes(World { body: done() }, true, true) == ["0", "Method.Post /issues/5/comments", "Method.Patch /pulls/5"]
+}

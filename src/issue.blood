@@ -15,18 +15,28 @@ priv struct NewIssue { title: str, body: str, labels: Vec<str> }
 priv struct IssueChange { title: str, body: str }
 
 @derive(std.Json)
-priv struct IssueState { state: str }
+pub struct IssueState { pub state: str }
 
 @derive(std.Json)
-priv struct NewComment { body: str }
+pub struct NewComment { pub body: str }
 
 priv const LABEL_COLOR: str = "ededed"
 priv const LABEL_DESCRIPTION: str = "Opened by a scheduled workflow"
 
-priv struct Repo { owner: str, name: str, token: str }
+/// The repository a command acts on, and the token it acts with.
+pub struct Repo { pub owner: str, pub name: str, pub token: str }
+
+/// The repository GH_REPO names, with GH_TOKEN.
+pub fn repo_from_env() -> Repo needs { std.sys.Env } fails { Fault } {
+    let secret = std.sys.Env.var("GH_TOKEN") ?? fail fault("GH_TOKEN is required")
+    let full_name = std.sys.Env.var("GH_REPO") ?? fail fault("GH_REPO is required")
+    let parts = full_name.split("/")
+    if parts.len() != 2 { fail fault("GH_REPO is not owner/name") }
+    Repo { owner: parts[0].clone(), name: parts[1].clone(), token: secret }
+}
 
 /// A request to `parts` under this repository, with a JSON body when there is one.
-priv fn Repo.request(r: Repo, method: http.Method, parts: Vec<str>, query: Vec<(str, str)>, body: str) -> http.ClientRequest fails { Fault } {
+pub fn Repo.request(r: Repo, method: http.Method, parts: Vec<str>, query: Vec<(str, str)>, body: str) -> http.ClientRequest fails { Fault } {
     let segments: Vec<str> = ["repos", r.owner.clone(), r.name.clone()]
     for p in parts { segments.push(p.clone()) }
     let req = api_request(method, api_url(segments, query), .Some(r.token.clone()))?
@@ -34,11 +44,11 @@ priv fn Repo.request(r: Repo, method: http.Method, parts: Vec<str>, query: Vec<(
 }
 
 /// Creates the label, or resets its colour and description when it exists.
-priv fn ensure_label(r: Repo, label: str) needs { http.Client } fails { Fault } {
-    let create = r.request(.Post, ["labels"], [], std.json.encode(NewLabel { name: label.clone(), color: LABEL_COLOR.clone(), description: LABEL_DESCRIPTION.clone() }))?
+pub fn ensure_label(r: Repo, label: str, color: str, description: str) needs { http.Client } fails { Fault } {
+    let create = r.request(.Post, ["labels"], [], std.json.encode(NewLabel { name: label.clone(), color: color.clone(), description: description.clone() }))?
     let answer = try http.Client.execute(create)
     if answer is .Ok(resp) && resp.status == 422 {
-        let _ = send(r.request(.Patch, ["labels", label.clone()], [], std.json.encode(LabelChange { color: LABEL_COLOR.clone(), description: LABEL_DESCRIPTION.clone() }))?)?
+        let _ = send(r.request(.Patch, ["labels", label.clone()], [], std.json.encode(LabelChange { color: color.clone(), description: description.clone() }))?)?
         return
     }
     let _ = body_of(answer)?
@@ -56,13 +66,8 @@ priv fn open_issue(r: Repo, label: str) -> Option<u64> needs { http.Client } fai
 }
 
 fn run_report_issue(label: str, title: str, body_file: str, findings: u64) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Fault } {
-    let secret = std.sys.Env.var("GH_TOKEN") ?? fail fault("GH_TOKEN is required")
-    let full_name = std.sys.Env.var("GH_REPO") ?? fail fault("GH_REPO is required")
-    let parts = full_name.split("/")
-    if parts.len() != 2 { fail fault("GH_REPO is not owner/name") }
-    let r = Repo { owner: parts[0].clone(), name: parts[1].clone(), token: secret }
-
-    ensure_label(r, label)?
+    let r = repo_from_env()?
+    ensure_label(r, label, LABEL_COLOR, LABEL_DESCRIPTION)?
     let existing = open_issue(r, label)?
     if findings > 0 {
         let body = read_file(body_file)?
