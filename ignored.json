@@ -58,6 +58,10 @@
       "reason": "A Rust dictation app; Blood is only used for a site script."
     },
     {
+      "repository": "anomalyco/isocast",
+      "reason": "A Rust app; Blood is a small part of it, used for FLAC audio, plugins and verification models."
+    },
+    {
       "repository": "autotelic/tweed",
       "reason": "A TypeScript extension; its Blood code is a small part of the project."
     },

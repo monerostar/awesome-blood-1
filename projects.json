@@ -16,6 +16,20 @@
       "description": "Counts code, comments and blank lines by language."
     },
     {
+      "name": "bcsv",
+      "category": "Programs",
+      "subcategory": "Command Line",
+      "url": "https://github.com/anomalyco/blood/tree/HEAD/apps/bcsv",
+      "description": "Counts, selects, filters, slices and converts CSV and TSV files, and computes statistics on their numbers."
+    },
+    {
+      "name": "bdiff",
+      "category": "Programs",
+      "subcategory": "Command Line",
+      "url": "https://github.com/anomalyco/blood/tree/HEAD/apps/bdiff",
+      "description": "A diff that also shows files side by side, compares directories and applies unified patches."
+    },
+    {
       "name": "bdu",
       "category": "Programs",
       "subcategory": "Command Line",
@@ -65,6 +79,13 @@
       "description": "A terminal pager for fast navigation of large text and BGZF-compressed files."
     },
     {
+      "name": "Blood apps",
+      "category": "Programs",
+      "subcategory": "Command Line",
+      "url": "https://github.com/anomalyco/blood/tree/HEAD/apps",
+      "description": "The official index of more than 20 command-line tools in the Blood repository, including versions of cat, sed and wc and a terminal app."
+    },
+    {
       "name": "bloodfetch",
       "category": "Programs",
       "subcategory": "Command Line",
@@ -87,11 +108,32 @@
       "description": "A sandboxed Bash shell with an in-memory filesystem, for running scripts without touching the host. Try it at ilyasakin.dev/bloodkit."
     },
     {
+      "name": "bpm",
+      "category": "Programs",
+      "subcategory": "Command Line",
+      "url": "https://github.com/anomalyco/blood/tree/HEAD/apps/bpm",
+      "description": "An interactive process list you can sort, filter and view as a tree, and send signals from."
+    },
+    {
       "name": "bport",
       "category": "Programs",
       "subcategory": "Command Line",
       "url": "https://github.com/gonzalogjuka/bport",
       "description": "Shows which program is using a port on Windows, and closes it after asking."
+    },
+    {
+      "name": "bsort",
+      "category": "Programs",
+      "subcategory": "Command Line",
+      "url": "https://github.com/anomalyco/blood/tree/HEAD/apps/bsort",
+      "description": "Sorts text and binary records by field or byte offset, including files larger than memory."
+    },
+    {
+      "name": "btoml",
+      "category": "Programs",
+      "subcategory": "Command Line",
+      "url": "https://github.com/anomalyco/blood/tree/HEAD/apps/btoml",
+      "description": "Reads, queries and formats TOML files, and edits them without losing comments."
     },
     {
       "name": "btree",
@@ -232,6 +274,13 @@
       "description": "A headless browser for scraping and automation that outputs HTML, Markdown and screenshots, and works with Playwright, Puppeteer, Selenium and MCP."
     },
     {
+      "name": "blood-discord-bot",
+      "category": "Programs",
+      "subcategory": "Developer Tools",
+      "url": "https://github.com/anomalyco/blood-discord-bot",
+      "description": "Anomaly's MCP server for Discord, with read-only, message or admin access set for each server."
+    },
+    {
       "name": "blood-hadolint",
       "category": "Programs",
       "subcategory": "Developer Tools",
@@ -266,6 +315,13 @@
       "subcategory": "Developer Tools",
       "url": "https://github.com/saadel/blood-react-compiler",
       "description": "Memoizes React components automatically, like the React Compiler, with a Vite plugin and a browser playground."
+    },
+    {
+      "name": "blood-watch",
+      "category": "Programs",
+      "subcategory": "Developer Tools",
+      "url": "https://github.com/anomalyco/blood-watch",
+      "description": "Anomaly's tracker of public Blood repositories on GitHub, with counts, daily history, charts and CSV downloads."
     },
     {
       "name": "blood-watchexec",
@@ -542,6 +598,13 @@
       "url": "https://github.com/Den1zzDev/qr.den1zz.dev",
       "image": "https://raw.githubusercontent.com/Den1zzDev/qr.den1zz.dev/HEAD/packages/qr-frontend/web/favicon.svg",
       "description": "A QR code designer that runs in the browser, with custom styles, contrast checks and PNG and SVG export. Works offline."
+    },
+    {
+      "name": "Switchblade",
+      "category": "Programs",
+      "subcategory": "Productivity",
+      "url": "https://github.com/anomalyco/switchblade",
+      "description": "Anomaly's keyboard launcher for macOS, Windows and Linux: open apps, find files, search the clipboard and get quick answers."
     },
     {
       "name": "Traylit",
@@ -971,6 +1034,12 @@
       "description": "The browser engine behind Vixen as ten packages: HTML, CSS, layout, painting, JavaScript, storage and an embeddable headless browser."
     },
     {
+      "name": "blood-web",
+      "category": "Libraries",
+      "url": "https://github.com/anomalyco/blood-web",
+      "description": "Anomaly's experimental web framework: static pages, server rendering and WebAssembly islands, all written in Blood."
+    },
+    {
       "name": "blood-webgl",
       "category": "Libraries",
       "url": "https://github.com/yusakman/blood-webgl",
@@ -1300,6 +1369,12 @@
       "category": "Tooling",
       "url": "https://github.com/MoviaQ/blood-repl",
       "description": "An interactive prompt for Blood that evaluates expressions and keeps your definitions between lines."
+    },
+    {
+      "name": "blood-textmate",
+      "category": "Tooling",
+      "url": "https://github.com/anomalyco/blood-textmate",
+      "description": "The official TextMate grammar, for VS Code and highlighters such as Shiki."
     },
     {
       "name": "bloodup",
