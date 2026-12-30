@@ -180,7 +180,7 @@ priv fn collect_metadata(projects: Vec<Project>, token: Option<str>) -> Vec<Meta
         let slash = name.find("/") ?? 0
         repo_requests.push(api_request(.Get, api_url(["repos", name[..slash].clone(), name[slash + 1..].clone()], []), token)?)
     }
-    let answers = http.Client.execute_all(repo_requests, IN_FLIGHT)
+    let answers = send_all(repo_requests)
     let repos: Map<str, Repository> = Map.new()
     for i in 0..names.len() {
         try { repos.insert(names[i].clone(), decode_body<Repository>(body_of(answers[i])?)?) } catch {
@@ -219,8 +219,8 @@ priv fn collect_metadata(projects: Vec<Project>, token: Option<str>) -> Vec<Meta
             commit_requests.push(graphql_request(commits_query(t, t.branch ?? repo.default_branch, now), secret)?)
         }
     }
-    let releases = http.Client.execute_all(release_requests, IN_FLIGHT)
-    let commits = http.Client.execute_all(commit_requests, IN_FLIGHT)
+    let releases = send_all(release_requests)
+    let commits = send_all(commit_requests)
     for k in 0..fetched.len() {
         let i = fetched[k]
         let .Some(t) = target(projects[i].url) else { continue }

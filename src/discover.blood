@@ -297,7 +297,7 @@ fn run_discover(output: Option<str>) -> u8 needs { http.Client, std.sys.Clock, s
         let slash = name.find("/") ?? 0
         requests.push(api_request(.Get, api_url(["repos", name[..slash].clone(), name[slash + 1..].clone()], []), .Some(secret.clone()))?)
     }
-    let answers = http.Client.execute_all(requests, IN_FLIGHT)
+    let answers = send_all(requests)
     let found: Vec<Candidate> = []
     for i in 0..names.len() {
         let repo = try { decode_body<Repository>(body_of(answers[i])?)? } catch {

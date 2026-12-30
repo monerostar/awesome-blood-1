@@ -150,3 +150,20 @@ test "the discovery report lists users first and escapes cells" {
     assert report.contains("| [ada/engine](https://github.com/ada/engine) | 5 | 2026-12-29 | a\\|b c | Blood package |")
     assert !report.contains("Only mentions Blood")
 }
+
+test "long lists of requests are sent in small batches and answered in order" {
+    provide { http.Client.Stub(.empty()) } {
+        let reqs: Vec<http.ClientRequest> = []
+        for i in 0..20u64 {
+            http.ClientStubCtrl.on_get("/n/$i", 200, "$i")
+            reqs.push(api_request(.Get, api_url(["n", "$i"], []), .None)?)
+        }
+        // Nothing answers this one, so it is tried twice.
+        reqs.push(api_request(.Get, api_url(["missing"], []), .None)?)
+        let answers = send_all(reqs)
+        assert answers.len() == 21
+        for i in 0..20u64 { assert body_of(answers[i])?.text()? == "$i" }
+        assert answers[20].is_err()
+        assert http.ClientStubCtrl.request_count() == 22
+    }
+}

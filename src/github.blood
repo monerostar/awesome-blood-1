@@ -61,6 +61,24 @@ pub fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Client 
     body_of(try http.Client.execute(req))?
 }
 
+/// Answers to `reqs`, in order, IN_FLIGHT at a time. The client's timeouts count from the start of a
+/// batch, so one long batch would fail the requests still waiting for their turn. A request that
+/// got no answer is sent once more; every request here only reads, so that is safe.
+pub fn send_all(reqs: Vec<http.ClientRequest>) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { http.Client } {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let from: u64 = 0
+    while from < reqs.len() {
+        let to = std.num.min(from + IN_FLIGHT, reqs.len())
+        let batch = reqs.slice(from, to)
+        let answers = http.Client.execute_all(batch, IN_FLIGHT)
+        for i in 0..batch.len() {
+            out.push(if answers[i].is_err() { try http.Client.execute(batch[i]) } else { answers[i].clone() })
+        }
+        from = to
+    }
+    out
+}
+
 /// JSON text for a GraphQL string literal.
 pub fn graphql_quote(text: str) -> str { std.json.encode<str>(text) }
 
