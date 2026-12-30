@@ -1,0 +1,214 @@
+/// The looks only the prototypes use: liquid metal, neon, halftone and flat panels. Adapted from
+/// rune-fx's `common.wgsl`, `fill.wgsl` and `glow.wgsl`; see ../LICENSE.
+namespace badges.prototypes
+
+@derive(Copy)
+pub struct Metal {
+    pub tint: u32 = 0xe9ecf0
+    pub light: u32 = 0xffffff
+    /// How strongly ripples bend the surface.
+    pub flow: f32
+    /// How wide ripples are, in points.
+    pub ripple: f32 = 100.0
+    pub bevel: f32
+    pub dome: f32 = 0.55
+    pub iridescence: f32 = 0.08
+    pub contrast: f32 = 1.0
+    /// Ripples run on from shape to shape, rather than starting from each one's centre.
+    pub shared: bool = false
+}
+
+const METAL_ANGLE: f32 = -0.12
+const NOISE_SEED: u32 = 1
+
+@overflow(wrap)
+fn hash(v: u32) -> u32 {
+    let s = v * 747796405u32 + 2891336453u32
+    let w = ((s >> ((s >> 28) + 4)) ^ s) * 277803737u32
+    (w >> 22) ^ w
+}
+
+/// The noise's gradient at a lattice point, dotted with (dx, dy).
+fn slope(cx: i32, cy: i32, seed: u32, dx: f32, dy: f32) -> f32 {
+    let bits = hash(cx.to_u32() ^ hash(cy.to_u32() ^ hash(seed)))
+    let a = (bits >> 8).to_f32() / 16777216.0 * std.f32.TAU
+    std.f32.cos(a) * dx + std.f32.sin(a) * dy
+}
+
+/// Gradient noise, about -1 to 1.
+fn noise(x: f32, y: f32, seed: u32) -> f32 {
+    let (fx, fy) = (x - std.f32.floor(x), y - std.f32.floor(y))
+    let (ix, iy) = (std.f32.floor(x).to_i32(), std.f32.floor(y).to_i32())
+    let ux = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let uy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    let top = badges.mix(slope(ix, iy, seed, fx, fy), slope(ix + 1, iy, seed, fx - 1.0, fy), ux)
+    let bottom = badges.mix(slope(ix, iy + 1, seed, fx, fy - 1.0), slope(ix + 1, iy + 1, seed, fx - 1.0, fy - 1.0), ux)
+    badges.mix(top, bottom, uy) * 1.41421
+}
+
+/// Height of the rippled surface.
+fn ripple(x: f32, y: f32) -> f32 {
+    noise(x, y, NOISE_SEED + 3) + 0.5 * noise((0.8 * x - 0.6 * y) * 2.03, (0.6 * x + 0.8 * y) * 2.03, NOISE_SEED + 17)
+}
+
+/// A photo studio reflected in direction `r`: a bright sky over a hard horizon, an overhead soft
+/// box, a strip light on each side, and a dark floor.
+fn studio(r: badges.Vec3, contrast: f32) -> badges.Vec3 {
+    let up = -r.y
+    let e = up + 0.1
+    let above = badges.larger(e, 0.0)
+    let sky = 0.2 + 0.6 * std.f32.exp(above * -3.2) + 0.45 * std.f32.exp(above * -24.0)
+    let box_at = badges.normalize(badges.Vec3 { x: -0.3, y: -0.82, z: 0.5 })
+    let key = badges.smoothstep(0.80, 0.95, badges.dot(r, box_at)) * 2.4
+    let strip = badges.gauss(r.x - 0.6, 0.075) * badges.smoothstep(-0.05, 0.2, e) * (1.0 - badges.smoothstep(0.55, 0.9, up)) * 1.7
+    let side = badges.gauss(r.x + 0.72, 0.045) * badges.smoothstep(0.0, 0.25, e) * (1.0 - badges.smoothstep(0.4, 0.8, up)) * 0.55
+    let lights = (key + strip + side) * contrast
+    let fl = badges.smoothstep(0.05, 1.0, -e)
+    let pool = 0.16 * badges.gauss(r.x + 0.25, 0.35) * badges.smoothstep(0.25, 0.9, -e)
+    let ground = (0.014 + 0.3 * fl * fl + pool + 0.05 * badges.gauss(e + 0.06, 0.04)) / (contrast * contrast)
+    let h = badges.smoothstep(-0.014, 0.014, e)
+    let air = sky * badges.mix(1.0, 0.82, badges.clamp(contrast - 1.0, 0.0, 1.0)) + lights
+    badges.Vec3 { x: badges.mix(ground * 1.04, air * 0.97, h), y: badges.mix(ground, air * 0.99, h), z: badges.mix(ground * 0.95, air * 1.03, h) }
+}
+
+/// Rolls bright light off instead of clipping it.
+fn shoulder(c: f32) -> f32 {
+    let k: f32 = 0.78
+    if c > k { k + (1.0 - k) * (1.0 - std.f32.exp((k - c) / (1.0 - k))) } else { c }
+}
+
+/// Polished metal at `p`, reflecting the studio through calm ripples.
+pub fn liquid_metal(s: badges.Shape, m: Metal, p: badges.Vec2, scale: f32) -> badges.Light {
+    let covered = badges.coverage(s, p, scale)
+    if covered <= 0.0 { return badges.DARK }
+    let tilt = badges.slab_tilt(s, p, m.bevel, m.dome)
+    let (cx, cy): (f32, f32) = if m.shared { (0.0, 0.0) } else { (s.x + s.w * 0.5, s.y + s.h * 0.5) }
+    let (u, w) = ((p.x - cx) / m.ripple, (p.y - cy) / m.ripple)
+    let warp_x = noise(u * 0.6, w * 0.6 + 1.7, NOISE_SEED + 7) * 0.9
+    let warp_y = noise(u * 0.6 + 4.3, w * 0.6, NOISE_SEED + 11) * 0.9
+    let (x, y) = (u + warp_x, w + warp_y)
+    let height = ripple(x, y)
+    let e: f32 = 0.04
+    let gx = (ripple(x + e, y) - height) / e
+    let gy = (ripple(x, y + e) - height) / e
+    // They calm toward the edge, so the outline stays crisp.
+    let k = m.flow * 0.42 * (1.0 - 0.6 * tilt.z * tilt.z)
+    let bend = badges.length(gx, gy) * k
+
+    let n = badges.normalize(badges.Vec3 { x: tilt.x - gx * k, y: tilt.y - gy * k, z: 1.0 })
+    let (rx, ry) = (2.0 * n.z * n.x, 2.0 * n.z * n.y)
+    let (cs, sn) = (std.f32.cos(METAL_ANGLE), std.f32.sin(METAL_ANGLE))
+    let r = badges.normalize(badges.Vec3 { x: cs * rx - sn * ry, y: sn * rx + cs * ry, z: 2.0 * n.z * n.z - 1.0 })
+    let env = studio(r, m.contrast)
+    let grazing = badges.clamp(1.0 - n.z, 0.0, 1.0)
+    let fresnel = grazing * grazing * grazing * grazing * grazing
+    let phase = 1.6 * (1.0 - n.z) + 0.35 * height
+    let film = m.iridescence * badges.clamp(badges.smoothstep(0.04, 0.45, 1.0 - n.z) + bend * 0.8, 0.0, 1.0)
+    let tint = badges.linear(m.tint)
+    let light = badges.linear(m.light)
+    badges.Light {
+        r: reflect(tint.x, env.x * light.x, fresnel, film, phase)
+        g: reflect(tint.y, env.y * light.y, fresnel, film, phase + 0.33)
+        b: reflect(tint.z, env.z * light.z, fresnel, film, phase + 0.67)
+        a: covered
+    }
+}
+
+/// One channel of a metal's reflection: its tint head on, white at grazing angles, with thin-film
+/// colour where the surface bends hardest.
+fn reflect(tint: f32, env: f32, fresnel: f32, film: f32, phase: f32) -> f32 {
+    let f = tint + (1.0 - tint) * fresnel
+    let color = 0.55 + 0.9 * (0.5 + 0.5 * std.f32.cos(std.f32.TAU * phase))
+    shoulder(f * badges.mix(1.0, color, film) * env)
+}
+
+@derive(Copy)
+pub struct Neon { pub color: u32, pub core: u32, pub radius: f32, pub intensity: f32, pub hot: f32 }
+
+/// A neon tube along the shape's edge: a hot hairline and coloured bloom outside it.
+pub fn neon(s: badges.Shape, n: Neon, p: badges.Vec2, scale: f32) -> badges.Light {
+    let d = s.distance(p)
+    let line = badges.gauss(d, 0.6)
+    let outside = badges.smoothstep(-1.0 / scale, 1.0 / scale, d)
+    let e = badges.knee(badges.bloom(badges.larger(d, 0.0), n.radius) * outside * n.intensity)
+    let a = badges.smaller(line * 0.6 * n.intensity + e * badges.GLOW_COVER, 1.0)
+    if a <= 0.0001 { return badges.DARK }
+    let tint = badges.linear(n.color)
+    let core = badges.linear(n.core)
+    let (hair, halo) = (line * 1.4 * n.intensity / a, e * 0.9 / a)
+    badges.Light {
+        r: badges.mix(tint.x, core.x, 0.7 * n.hot) * hair + tint.x * halo
+        g: badges.mix(tint.y, core.y, 0.7 * n.hot) * hair + tint.y * halo
+        b: badges.mix(tint.z, core.z, 0.7 * n.hot) * hair + tint.z * halo
+        a
+    }
+}
+
+@derive(Copy)
+pub struct Halftone {
+    pub ink: u32
+    pub base: u32
+    /// The dots' pitch, in points.
+    pub cell: f32
+    /// Which way the ink thins out, in radians.
+    pub ramp: f32 = 0.6
+    pub bias: f32
+    pub contrast: f32 = 0.0
+}
+
+const SCREEN_ANGLE: f32 = 0.785
+
+/// Ink dots on a base colour, growing along the ramp. A dot reads the tone at its own centre.
+pub fn halftone(s: badges.Shape, h: Halftone, p: badges.Vec2, scale: f32) -> badges.Light {
+    let covered = badges.coverage(s, p, scale)
+    if covered <= 0.0 { return badges.DARK }
+    let (cs, sn) = (std.f32.cos(SCREEN_ANGLE), std.f32.sin(SCREEN_ANGLE))
+    let (qx, qy) = (p.x - s.x - s.w * 0.5, p.y - s.y - s.h * 0.5)
+    let (rx, ry) = ((cs * qx + sn * qy) / h.cell, (cs * qy - sn * qx) / h.cell)
+    let (dx, dy) = (std.f32.cos(h.ramp), std.f32.sin(h.ramp))
+    let extent = std.f32.abs(s.w * 0.5 * dx) + std.f32.abs(s.h * 0.5 * dy)
+    let ink: f32 = 0.0
+    // The four nearest dots, so big dots merge across cell lines.
+    for i in 0..4u64 {
+        let cx = std.f32.floor(rx - 0.5) + (i % 2).to_f32() + 0.5
+        let cy = std.f32.floor(ry - 0.5) + (i / 2).to_f32() + 0.5
+        let (wx, wy) = ((cs * cx - sn * cy) * h.cell, (sn * cx + cs * cy) * h.cell)
+        let along = (wx * dx + wy * dy) / extent * 0.5
+        let tone = badges.clamp(along * h.contrast + 0.5 + h.bias * 0.5, 0.0, 1.0)
+        let radius = std.f32.sqrt((1.0 - tone) / std.f32.PI) * 1.12
+        ink = badges.larger(ink, badges.clamp(0.5 - (badges.length(rx - cx, ry - cy) - radius) * h.cell * scale, 0.0, 1.0))
+    }
+    let (paper, dots) = (badges.linear(h.base), badges.linear(h.ink))
+    badges.Light { r: badges.mix(paper.x, dots.x, ink), g: badges.mix(paper.y, dots.y, ink), b: badges.mix(paper.z, dots.z, ink), a: covered }
+}
+
+/// An sRGB colour and its opacity.
+@derive(Copy)
+pub struct Paint { pub hex: u32, pub alpha: f32 = 1.0 }
+
+/// A flat shape shaded from `top` to `bottom`, with a border inside its edge.
+@derive(Copy)
+pub struct Panel { pub top: Paint, pub bottom: Paint, pub border: Paint = Paint { hex: 0, alpha: 0.0 }, pub border_width: f32 = 0.0 }
+
+/// `c` over its own coverage.
+fn premultiplied(c: Paint) -> badges.Light {
+    let v = badges.linear(c.hex)
+    badges.Light { r: v.x * c.alpha, g: v.y * c.alpha, b: v.z * c.alpha, a: c.alpha }
+}
+
+pub fn panel(s: badges.Shape, look: Panel, p: badges.Vec2, scale: f32) -> badges.Light {
+    let covered = badges.coverage(s, p, scale)
+    let t = badges.clamp((p.y - s.y) / s.h, 0.0, 1.0)
+    let (from, to, edge) = (premultiplied(look.top), premultiplied(look.bottom), premultiplied(look.border))
+    let inner = badges.clamp(0.5 - (s.distance(p) + look.border_width) * scale, 0.0, 1.0)
+    let band = if look.border_width > 0.0 { covered - inner } else { 0.0 }
+    let under = covered * (1.0 - edge.a * band)
+    let a = badges.mix(from.a, to.a, t) * under + edge.a * band
+    if a <= 0.0 { return badges.DARK }
+    badges.Light {
+        r: (badges.mix(from.r, to.r, t) * under + edge.r * band) / a
+        g: (badges.mix(from.g, to.g, t) * under + edge.g * band) / a
+        b: (badges.mix(from.b, to.b, t) * under + edge.b * band) / a
+        a
+    }
+}

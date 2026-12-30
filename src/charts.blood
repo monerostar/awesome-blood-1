@@ -1,0 +1,92 @@
+/// Activity charts, assembled on the CPU from the bar sprites tools/badges renders.
+namespace awesome
+
+pub const DAYS: u64 = 28
+/// Bars: one per day, 4 pt wide on a 6 pt pitch, 6..32 pt tall on a log scale where 60 commits
+/// reach the top; a quiet day is a droplet. Heights round to the sprites' half-point steps.
+priv const BAR_PITCH_PT: f64 = 6.0
+priv const BAR_MIN_PT: f64 = 6.0
+priv const BAR_MAX_PT: f64 = 32.0
+priv const BAR_FULL_COMMITS: f64 = 60.0
+
+/// assets/bars/bars.json: pixel rects (x, y, w, h) keyed by bar height in half points, or "stub".
+@derive(std.Json)
+priv struct SpriteIndex { scale: f64, sprites: Map<str, Vec<u64>> }
+
+pub struct Sprites { priv sheet: image.Image, priv index: SpriteIndex }
+
+pub fn load_sprites() -> Sprites needs { std.sys.Fs } fails { Fault } {
+    let path = in_root("assets/bars/bars.png")
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => fail fault("reading $path: $kind") }
+    let sheet = try { image.png_decode(bytes, image.Caps.default(), .Libpng)? } catch { _ => fail fault("decoding $path") }
+    Sprites { sheet, index: read_json_as<SpriteIndex>("assets/bars/bars.json")? }
+}
+
+/// The sprite for a day with this many commits.
+pub fn bar_key(commits: u64) -> str {
+    if commits == 0 { return "stub" }
+    let level = std.f64.log1p(commits.to_f64()) / std.f64.log1p(BAR_FULL_COMMITS)
+    let capped = if level > 1.0 { 1.0 } else { level }
+    "${std.f64.round((BAR_MIN_PT + (BAR_MAX_PT - BAR_MIN_PT) * capped) * 2.0).to_u64()}"
+}
+
+priv fn sprite_rect(s: Sprites, key: str) -> Vec<u64> fails { Fault } {
+    let rect = s.index.sprites.lookup(key) ?? fail fault("bars.json has no $key sprite")
+    let inside = rect.len() == 4 && rect[0] + rect[2] <= s.sheet.w.to_u64() && rect[1] + rect[3] <= s.sheet.h.to_u64()
+    if !inside { fail fault("bars.json: the $key sprite is outside bars.png") }
+    rect
+}
+
+/// A chart's pixels: a bar per day, standing on the bottom edge.
+pub fn draw_chart(days: [u64], s: Sprites) -> image.Image fails { Fault } {
+    let scale = s.index.scale
+    let pitch = std.f64.round(BAR_PITCH_PT * scale).to_u64()
+    let height = std.f64.round(BAR_MAX_PT * scale).to_u64()
+    let width = pitch * (days.len() - 1) + sprite_rect(s, "stub")?[2]
+    let pixels: Vec<u8> = Vec.filled(width * height * 4, 0)
+    for day in 0..days.len() {
+        let key = bar_key(days[day])
+        let rect = sprite_rect(s, key)?
+        let (x, y, w, h) = (rect[0], rect[1], rect[2], rect[3])
+        if h > height || day * pitch + w > width { fail fault("bars.json: the $key sprite doesn't fit a chart") }
+        for row in 0..h {
+            let from = ((y + row) * s.sheet.w.to_u64() + x) * 4
+            let to = ((height - h + row) * width + day * pitch) * 4
+            for i in 0..w * 4 { pixels[to + i] = s.sheet.pixels[from + i] }
+        }
+    }
+    image.Image { w: width.to_u32(), h: height.to_u32(), pixels }
+}
+
+pub fn encode_png(picture: image.Image) -> Vec<u8> fails { Fault } {
+    try { image.png.encode(picture)? } catch { _ => fail fault("encoding a PNG") }
+}
+
+/// A file name for `name`: ASCII letters and digits in lower case, everything else a hyphen.
+pub fn slug(name: str) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.ascii_lower_str(name).chars() {
+        let word = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if word {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            std.text.push_scalar(mut out, c)
+        } else {
+            gap = true
+        }
+    }
+    if out.is_empty() { "chart" } else { out }
+}
+
+/// `slug(name)`, numbered when an earlier project already took it.
+pub fn unique_slug(name: str, mut taken: Set<str>) -> str {
+    let base = slug(name)
+    let candidate = base.clone()
+    let n: u64 = 1
+    while !taken.insert(candidate.clone()) {
+        n += 1
+        candidate = "$base-$n"
+    }
+    candidate
+}

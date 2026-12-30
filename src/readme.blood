@@ -1,0 +1,443 @@
+/// Generates README.md and the activity charts from projects.json and current GitHub metadata.
+///
+/// Each project gets a card: its icon, a plastic drop badge for its star tier, a bar chart of commits
+/// per day over the last 28 days and its latest release with how long ago it shipped (the
+/// workflow regenerates daily, so the age is at most a day stale). The badge art is rendered once by
+/// tools/badges; this only assembles charts from those sprites, so it needs no GPU.
+///
+/// Blood's own tools are not on GitHub; their latest version comes from blood-lang.org's changelog.
+///
+/// Charts are written to build/charts and published by the workflow to the `assets` branch.
+/// Without a GITHUB_TOKEN (GraphQL needs one) cards are generated without charts.
+namespace awesome
+
+priv const PLACEHOLDER: str = "<!-- PROJECTS -->"
+priv const BLOOD_URL: str = "https://github.com/anomalyco/blood"
+priv const SITE_URL: str = "https://blood-lang.org"
+/// Release notes for the tools published on SITE_URL, as JSON.
+priv const CHANGELOG_URL: str = "https://blood-lang.org/changelog.json"
+priv const MARK: str = "assets/blood-mark.svg"
+/// Published by the update-readme workflow; the query string busts GitHub's image cache.
+priv const ASSETS_URL: str = "https://raw.githubusercontent.com/neiii/awesome-blood/assets"
+/// The category whose community entries can be featured.
+priv const FEATURED_CATEGORY: str = "Programs"
+priv const FEATURED: u64 = 3
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+priv struct StarTier { minimum: u64, name: str }
+
+/// Star tiers, lowest first, each with its drop badge. The top tier's drop glows.
+priv fn star_tiers() -> [StarTier; 4] {
+    [
+        StarTier { minimum: 0, name: "dried" },
+        StarTier { minimum: 10, name: "dark" },
+        StarTier { minimum: 100, name: "red" },
+        StarTier { minimum: 1000, name: "bright" },
+    ]
+}
+
+@derive(std.Json)
+priv struct Projects { projects: Vec<Project> }
+
+@derive(std.Json)
+pub struct Project {
+    pub name: str
+    pub category: str
+    pub subcategory: Option<str>
+    pub url: str
+    pub description: str
+    pub image: Option<str>
+}
+
+/// A path inside the Blood repository, which shares the repository's stars.
+pub fn Project.inside_blood_repository(p: Project) -> bool { p.url.starts_with("$BLOOD_URL/") }
+
+/// The page name of a blood-lang.org URL, such as `bgrep`.
+pub fn Project.site_page(p: Project) -> Option<str> {
+    if !p.url.starts_with(SITE_URL) { return .None }
+    let rest = p.url[SITE_URL.len()..].clone()
+    if !rest.is_empty() && !rest.starts_with("/") { return .None }
+    while rest.starts_with("/") { rest = rest[1..].clone() }
+    while rest.ends_with("/") { rest = rest[..rest.len() - 1].clone() }
+    .Some(rest)
+}
+
+/// Made by the Blood team: the Blood repository or a page on the Blood site.
+pub fn Project.official(p: Project) -> bool {
+    p.url == BLOOD_URL || p.inside_blood_repository() || p.site_page() is .Some(_)
+}
+
+/// Made by someone other than Anomaly, which also publishes apps outside the Blood repository.
+pub fn Project.community(p: Project) -> bool {
+    if p.official() { return false }
+    if target(p.url) is .Some(t) { t.owner != "anomalyco" } else { true }
+}
+
+pub struct Release { pub tag: str, pub published: Option<std.time.Timestamp> }
+
+/// What a card shows from GitHub.
+pub struct Meta {
+    pub stars: Option<u64> = .None
+    /// Commits per day, oldest first.
+    pub days: Option<Vec<u64>> = .None
+    pub release: Option<Release> = .None
+}
+
+pub struct Card { pub project: Project, pub meta: Meta, pub chart: Option<str> }
+
+// ------------------------------------------------------------------ metadata
+
+/// A query for the exact commits per UTC day over the DAYS days ending with today's.
+pub fn commits_query(t: Target, branch: str, now: std.time.Timestamp) -> str {
+    let today = std.time.utc(now).date
+    let inside = if t.path is .Some(p) { ", path: ${graphql_quote(p)}" } else { "" }
+    let days: Vec<str> = []
+    for day in 0..DAYS {
+        let since = std.time.add_days(today, day.to_i64() - DAYS.to_i64() + 1)
+        let until = std.time.add_days(since, 1)
+        days.push("d$day: history(since: \"${std.time.format_date(since)}T00:00:00Z\", until: \"${std.time.format_date(until)}T00:00:00Z\"$inside) { totalCount }")
+    }
+    "{ repository(owner: ${graphql_quote(t.owner)}, name: ${graphql_quote(t.name)}) { object(expression: ${graphql_quote(branch)}) { ... on Commit { ${std.text.join(days, " ")} } } } }"
+}
+
+/// The counts in the answer to `commits_query`, oldest first.
+pub fn commits_of(data: std.json.Value, branch: str) -> Vec<u64> fails { Fault } {
+    let repo = data.get("repository") ?? fail fault("no repository in the answer")
+    let commit = repo.get("object") ?? fail fault("no commit at $branch")
+    if commit is .Null { fail fault("no commit at $branch") }
+    let out: Vec<u64> = []
+    for day in 0..DAYS {
+        let history = commit.get("d$day") ?? fail fault("missing day")
+        let count = history.get("totalCount") ?? fail fault("missing day")
+        out.push(count.as_u64() ?? fail fault("missing day"))
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct LatestRelease { tag_name: str, published_at: Option<str> }
+
+/// The latest release in a response, or none when the repository has no releases.
+priv fn release_of(r: Result<http.ClientResponse, http.ClientError>) -> Option<Release> fails { Fault } {
+    if r is .Ok(resp) && resp.status == 404 { return .None }
+    let found = decode_body<LatestRelease>(body_of(r)?)?
+    let published: Option<std.time.Timestamp> = .None
+    if found.published_at is .Some(text) {
+        published = .Some(try { std.time.parse_rfc3339(text)? } catch { std.Malformed { .. } => fail fault("bad release date $text") })
+    }
+    .Some(Release { tag: found.tag_name, published })
+}
+
+@derive(std.Json)
+priv struct Changelog { releases: Vec<ChangelogEntry> }
+
+@derive(std.Json)
+priv struct ChangelogEntry {
+    tool: str
+    version: str
+    date: str
+    @std.Json(default: false)
+    latest: bool
+}
+
+/// The latest release of each tool in blood-lang.org's changelog, by tool name.
+priv fn site_releases_of(log: Changelog) -> Map<str, Release> fails { Fault } {
+    let latest: Map<str, ChangelogEntry> = Map.new()
+    for entry in log.releases {
+        let newer = true
+        if latest.get_view(entry.tool) is .Some(current) {
+            newer = if entry.latest == current.latest { entry.date > current.date } else { entry.latest }
+        }
+        if newer { latest.insert(entry.tool.clone(), entry.clone()) }
+    }
+    let out: Map<str, Release> = Map.new()
+    for tool in latest.keys_view() {
+        let entry = latest.get(tool) ?? continue
+        let at = try { std.time.parse_rfc3339("${entry.date}T00:00:00Z")? } catch { std.Malformed { .. } => fail fault("bad release date ${entry.date}") }
+        out.insert(tool.clone(), Release { tag: "v${entry.version}", published: .Some(at) })
+    }
+    out
+}
+
+/// A JSON document from outside the GitHub API. The token is never sent there.
+priv fn fetch_changelog() -> Map<str, Release> needs { http.Client } fails { Fault } {
+    let req = try { http.ClientRequest.get(CHANGELOG_URL).with_header("User-Agent", "awesome-blood")? } catch { _ => fail fault("bad header") }
+    site_releases_of(decode_body<Changelog>(send(req)?)?)?
+}
+
+/// Every project's card data, in order. What can't be fetched is left out with a warning.
+priv fn collect_metadata(projects: Vec<Project>, token: Option<str>) -> Vec<Meta> needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let warnings: Vec<str> = []
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for p in projects {
+        if target(p.url) is .Some(t) {
+            if seen.insert(t.repository()) { names.push(t.repository()) }
+        }
+    }
+    let repo_requests: Vec<http.ClientRequest> = []
+    for name in names {
+        let slash = name.find("/") ?? 0
+        repo_requests.push(api_request(.Get, api_url(["repos", name[..slash].clone(), name[slash + 1..].clone()], []), token)?)
+    }
+    let answers = http.Client.execute_all(repo_requests, IN_FLIGHT)
+    let repos: Map<str, Repository> = Map.new()
+    for i in 0..names.len() {
+        try { repos.insert(names[i].clone(), decode_body<Repository>(body_of(answers[i])?)?) } catch {
+            Fault { message } => warnings.push("${names[i]}: $message")
+        }
+    }
+
+    let site: Map<str, Release> = Map.new()
+    if projects.any({ p => p.site_page() is .Some(_) }) {
+        site = try { fetch_changelog()? } catch {
+            Fault { message } => { warnings.push("$CHANGELOG_URL: $message"); Map.new() }
+        }
+    }
+
+    // Two requests for each project on GitHub: its latest release and, with a token, its commits.
+    let now = std.sys.Clock.wall()
+    let metas: Vec<Meta> = []
+    let fetched: Vec<u64> = []
+    let release_requests: Vec<http.ClientRequest> = []
+    let commit_requests: Vec<http.ClientRequest> = []
+    for i in 0..projects.len() {
+        let p = projects[i]
+        metas.push(Meta {})
+        if p.site_page() is .Some(page) {
+            if site.lookup(page) is .Some(release) {
+                metas[i].release = .Some(release)
+                continue
+            }
+        }
+        let .Some(t) = target(p.url) else { continue }
+        let .Some(repo) = repos.lookup(t.repository()) else { continue }
+        metas[i].stars = .Some(repo.stargazers_count)
+        fetched.push(i)
+        release_requests.push(api_request(.Get, api_url(["repos", t.owner.clone(), t.name.clone(), "releases", "latest"], []), token)?)
+        if token is .Some(secret) {
+            commit_requests.push(graphql_request(commits_query(t, t.branch ?? repo.default_branch, now), secret)?)
+        }
+    }
+    let releases = http.Client.execute_all(release_requests, IN_FLIGHT)
+    let commits = http.Client.execute_all(commit_requests, IN_FLIGHT)
+    for k in 0..fetched.len() {
+        let i = fetched[k]
+        let .Some(t) = target(projects[i].url) else { continue }
+        try { metas[i].release = release_of(releases[k])? } catch {
+            Fault { message } => warnings.push("${t.label()} release: $message")
+        }
+        if k < commits.len() {
+            let branch = t.branch ?? "the default branch"
+            try { metas[i].days = .Some(commits_of(graphql_data(body_of(commits[k])?)?, branch)?) } catch {
+                Fault { message } => warnings.push("${t.label()} activity: $message")
+            }
+        }
+    }
+
+    warnings.sort()
+    for i in 0..warnings.len() {
+        if i > 0 && warnings[i] == warnings[i - 1] { continue }
+        std.sys.Stdio.eprintln("warning: GitHub metadata unavailable for ${warnings[i]}")
+    }
+    metas
+}
+
+/// Writes one chart per project with activity; returns each chart's URL with a content hash.
+priv fn write_charts(projects: Vec<Project>, metas: Vec<Meta>) -> Vec<Option<str>> needs { std.sys.Fs } fails { Fault } {
+    let sprites = load_sprites()?
+    let dir = in_root("build/charts")
+    try {
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.make_dir_all(dir)?
+    } catch { std.sys.IoError { kind, .. } => fail fault("clearing $dir: $kind") }
+    let taken: Set<str> = Set.new()
+    let urls: Vec<Option<str>> = []
+    for i in 0..projects.len() {
+        let .Some(days) = metas[i].days else {
+            urls.push(.None)
+            continue
+        }
+        let png = encode_png(draw_chart(days, sprites)?)?
+        let name = "${unique_slug(projects[i].name, mut taken)}.png"
+        let hash = std.enc.hex_str(std.crypto.sha256(png))
+        write_file(std.path.join(dir, name), png)?
+        urls.push(.Some("$ASSETS_URL/charts/$name?v=${hash[..12]}"))
+    }
+    urls
+}
+
+// ------------------------------------------------------------------ cards
+
+/// `text` for an HTML attribute or element.
+pub fn escape_html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#x27;")
+}
+
+/// 999, 1k, 5.5k, 12.3k, 120k, 1.2m.
+pub fn compact(value: u64) -> str {
+    if value < 1_000 { return "$value" }
+    let thousands = value < 1_000_000
+    let number = value.to_f64() / (if thousands { 1e3 } else { 1e6 })
+    let text = std.text.fmt_f64_fixed_ties_even(number, if number < 100.0 { 1 } else { 0 })
+    if text.ends_with(".0") { text = text[..text.len() - 2].clone() }
+    "$text${if thousands { "k" } else { "m" }}"
+}
+
+priv fn icon_url(p: Project) -> str {
+    if p.image is .Some(url) { return url.clone() }
+    if !p.official() {
+        if target(p.url) is .Some(t) { return "https://github.com/${t.owner}.png?size=128" }
+    }
+    MARK
+}
+
+/// "today", "1d ago", "12d ago".
+pub fn age(published: std.time.Timestamp, now: std.time.Timestamp) -> str {
+    let days = (now.ns - published.ns) / DAY_NS
+    if days <= 0 { "today" } else { "${days}d ago" }
+}
+
+pub fn star_tier(stars: u64) -> str {
+    let name = ""
+    for tier in star_tiers() {
+        if stars >= tier.minimum { name = tier.name.clone() }
+    }
+    name
+}
+
+pub fn render_card(c: Card, icon_size: u64, now: std.time.Timestamp) -> str {
+    let p = c.project
+    let url = escape_html(p.url)
+    let lines: Vec<str> = [
+        "<a href=\"$url\"><img src=\"${escape_html(icon_url(p))}\" width=\"$icon_size\" height=\"$icon_size\" alt=\"\"></a>",
+        "<a href=\"$url\"><b>${escape_html(p.name)}</b></a>",
+    ]
+    // Paths inside the Blood repository share its stars, so they show only their own activity.
+    if c.meta.stars is .Some(stars) && !p.inside_blood_repository() {
+        let count = compact(stars)
+        let noun = if stars == 1 { "star" } else { "stars" }
+        lines.push("<img src=\"assets/drops/drop-${star_tier(stars)}.png\" height=\"44\" align=\"middle\" alt=\"$count $noun\"> <b>$count</b>")
+    }
+    if c.chart is .Some(chart) {
+        lines.push("<img src=\"${escape_html(chart)}\" height=\"32\" alt=\"Commits per day over the last $DAYS days\">")
+    }
+    if c.meta.release is .Some(release) {
+        let when = if release.published is .Some(at) { " ${age(at, now)}" } else { "" }
+        lines.push("<sub><code>${escape_html(release.tag)}</code>$when</sub>")
+    }
+    lines.push("<sub>${escape_html(p.description)}</sub>")
+    "<td align=\"center\" valign=\"top\" width=\"33%\">\n${std.text.join(lines, "<br>\n")}\n</td>"
+}
+
+/// The cards at `picks`, three to a row.
+priv fn render_grid(cards: Vec<Card>, picks: Vec<u64>, icon_size: u64, now: std.time.Timestamp) -> str {
+    let out = "<table>\n"
+    for i in 0..picks.len() {
+        if i % 3 == 0 { out.push("<tr>\n") }
+        out.push(render_card(cards[picks[i]], icon_size, now))
+        out.push("\n")
+        if i % 3 == 2 || i + 1 == picks.len() { out.push("</tr>\n") }
+    }
+    out.push("</table>")
+    out
+}
+
+/// GitHub's anchor for a heading: lowercase, punctuation dropped, spaces to hyphens.
+pub fn anchor(heading: str) -> str {
+    let out = ""
+    for c in std.text.lower(heading).chars() {
+        let kept = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if kept { std.text.push_scalar(mut out, c) } else if c == ' ' { out.push("-") }
+    }
+    out
+}
+
+/// The distinct values of `of` over the cards at `picks`, in the order they first appear.
+priv fn distinct(cards: Vec<Card>, picks: Vec<u64>, of: Card -> Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in picks {
+        if of(cards[i]) is .Some(value) {
+            if !out.contains(value) { out.push(value.clone()) }
+        }
+    }
+    out
+}
+
+pub fn render_catalog(cards: Vec<Card>, now: std.time.Timestamp) -> str {
+    let all = [i for i in 0..cards.len()]
+    // Categories and subcategories in the order projects.json lists them.
+    let categories = distinct(cards, all) { c => .Some(c.project.category.clone()) }
+
+    let featured = [i for i in all if cards[i].project.category == FEATURED_CATEGORY && cards[i].project.community() && cards[i].meta.stars is .Some(_)]
+    featured.sort_by { a, b =>
+        let by_stars = (cards[b].meta.stars ?? 0).cmp(cards[a].meta.stars ?? 0)
+        if by_stars is .Equal { a.cmp(b) } else { by_stars }
+    }
+    featured.truncate(FEATURED)
+
+    let contents: Vec<str> = []
+    for category in categories {
+        let count = all.filter({ i => cards[i].project.category == category }).len()
+        contents.push("[$category](#${anchor(category)}) ($count)")
+    }
+    let sections: Vec<str> = [std.text.join(contents, " · ")]
+    if !featured.is_empty() {
+        sections.push("## Featured")
+        sections.push(render_grid(cards, featured, 96, now))
+    }
+    for category in categories {
+        sections.push("## $category")
+        let members = [i for i in all if cards[i].project.category == category]
+        // Entries without a subcategory come first, then one subsection per subcategory.
+        let plain = [i for i in members if cards[i].project.subcategory is .None]
+        if !plain.is_empty() { sections.push(render_grid(cards, plain, 56, now)) }
+        let named = distinct(cards, members) { c => c.project.subcategory.clone() }
+        if named.len() > 1 {
+            sections.push(std.text.join(["[$s](#${anchor(s)})" for s in named], " · "))
+        }
+        for s in named {
+            sections.push("### $s")
+            let entries = [i for i in members if (cards[i].project.subcategory ?? "") == s]
+            sections.push(render_grid(cards, entries, 56, now))
+        }
+    }
+
+    let tiers: Vec<str> = []
+    for tier in star_tiers() {
+        tiers.push(if tier.minimum == 0 { "${tier.name} under ${star_tiers()[1].minimum}" } else { "${tier.name} ${compact(tier.minimum)}+" })
+    }
+    sections.push("<sub>Stars, by drop: ${std.text.join(tiers, ", ")}. Bars: commits per day over the last $DAYS days, oldest on the left; a droplet is a quiet day.</sub>")
+    std.text.join(sections, "\n\n")
+}
+
+fn run_readme(check: bool) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let secret = token()
+    if secret is .None { std.sys.Stdio.eprintln("warning: no GITHUB_TOKEN; generating without activity charts") }
+    let projects = read_json_as<Projects>("projects.json")?.projects
+    let template = read_file(in_root("README.template.md"))?
+    if template.split(PLACEHOLDER).len() != 2 { fail fault("README.template.md must contain exactly one $PLACEHOLDER marker") }
+
+    let metas = collect_metadata(projects, secret)?
+    let charts = write_charts(projects, metas)?
+    let chart_count = charts.filter({ c => c is .Some(_) }).len()
+    let cards: Vec<Card> = []
+    for i in 0..projects.len() {
+        cards.push(Card { project: projects[i].clone(), meta: metas[i].clone(), chart: charts[i].clone() })
+    }
+    let page = template.replace(PLACEHOLDER, render_catalog(cards, std.sys.Clock.wall()))
+    let generated = "${page.trim_end()}\n"
+
+    let path = in_root("README.md")
+    if check {
+        if (std.sys.Fs.read_text(path) ?? "") != generated {
+            std.sys.Stdio.eprintln("README.md is out of date; run `blood run awesome.main -- readme`.")
+            return 1
+        }
+        print_line("README.md is current.")?
+        return 0
+    }
+    write_file(path, std.bytes.of_str(generated))?
+    print_line("Generated README.md with ${projects.len()} projects and $chart_count charts.")?
+    0
+}

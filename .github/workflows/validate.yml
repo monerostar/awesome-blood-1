@@ -10,8 +10,8 @@ on:
       - projects.schema.json
       - ignored.json
       - ignored.schema.json
-      - Cargo.toml
-      - Cargo.lock
+      - package.blood
+      - package.lock
       - src/**
       - README.template.md
       - assets/**
@@ -32,16 +32,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Ensure README is not modified
-        if: github.event_name == 'pull_request'
-        run: |
-          if ! git diff --quiet "origin/${{ github.base_ref }}...HEAD" -- README.md; then
-            echo "::error::README.md is generated. Pull Requests should only edit \`projects.json\`."
-            exit 1
-          fi
-
       - name: Set up awesome
         uses: ./.github/actions/awesome
+
+      - name: Ensure README is not modified
+        if: github.event_name == 'pull_request'
+        run: awesome check-readme-untouched "${{ github.base_ref }}"
 
       - name: Validate projects.json and ignored.json
         run: awesome validate

@@ -1,0 +1,73 @@
+/// Reading and writing the repository's files, and the settings a command reads.
+namespace awesome
+
+/// The repository root, where projects.json and the README live: the nearest directory at or
+/// above the working directory that has a projects.json. Found at run time, so a prebuilt binary
+/// works from any checkout.
+pub fn root() -> str needs { std.sys.Fs } {
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    let dir = cwd.clone()
+    while true {
+        if std.sys.Fs.exists(std.path.join(dir, "projects.json")) ?? false { return dir }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() || up == dir { return cwd }
+        dir = up
+    }
+    cwd
+}
+
+pub fn in_root(name: str) -> str needs { std.sys.Fs } { std.path.join(root(), name) }
+
+/// The text of the file at `path`.
+pub fn read_file(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail fault("reading $path: $kind")
+        std.Malformed { .. } => fail fault("reading $path: not UTF-8")
+    }
+}
+
+pub fn write_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.write(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail fault("writing $path: $kind")
+    }
+}
+
+/// A JSON file under the repository root.
+pub fn read_json(name: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    let text = read_file(in_root(name))?
+    try { std.json.Value.parse_bytes(text)? } catch { std.json.Bad { .. } => fail fault("parsing $name: invalid JSON") }
+}
+
+/// A JSON file under the repository root, as a `T`.
+pub fn read_json_as<T: std.Json>(name: str) -> T needs { std.sys.Fs } fails { Fault } {
+    let text = read_file(in_root(name))?
+    try { std.json.decode<T>(text)? } catch { std.json.Bad { .. } => fail fault("parsing $name: not the expected JSON") }
+}
+
+/// The value `.env` text gives `name`, without its quotes.
+pub fn dotenv_value(text: str, name: str) -> Option<str> {
+    for line in text.lines() {
+        let entry = line.trim()
+        if entry.starts_with("export ") { entry = entry[7..].trim() }
+        let at = entry.find("=") ?? continue
+        if entry[..at].trim() != name { continue }
+        let value = entry[at + 1..].trim()
+        let n = value.len()
+        let quoted = n >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'")))
+        return .Some(if quoted { value[1..n - 1].clone() } else { value })
+    }
+    .None
+}
+
+/// GITHUB_TOKEN from the environment or a local `.env`.
+pub fn token() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let set = std.sys.Env.var("GITHUB_TOKEN")
+    if set is .None {
+        set = dotenv_value(std.sys.Fs.read_text(in_root(".env")) ?? "", "GITHUB_TOKEN")
+    }
+    if set is .Some(t) && !t.is_empty() { .Some(t.clone()) } else { .None }
+}
+
+pub fn print_line(text: str) needs { std.sys.Stdio } fails { Fault } {
+    try { std.sys.Stdio.write_out("$text\n")? } catch { std.sys.IoError { kind, .. } => fail fault("writing to stdout: $kind") }
+}

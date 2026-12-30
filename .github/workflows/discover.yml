@@ -35,4 +35,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: .github/scripts/report-issue.sh new-projects "New Blood projects" candidates.md "${{ steps.search.outputs.count }}"
+        run: awesome report-issue new-projects "New Blood projects" candidates.md "${{ steps.search.outputs.count }}"

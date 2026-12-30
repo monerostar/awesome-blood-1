@@ -1,0 +1,164 @@
+/// Renders awesome-blood's plastic drop badges and the bar chart sprite sheet at 4x with
+/// transparent backgrounds.
+///
+/// Writes `drops/drop-<tier>.png` (a 20 pt drop in a 44 pt tall image, placed so `align="middle"`
+/// centres it on a line of text, with room for the top tier's glow) and `bars/bars.png` with
+/// `bars/bars.json` (every bar the chart can draw, keyed by height in half points). Only the look
+/// lives here; the `awesome` tool assembles the charts.
+namespace badges
+
+/// Pixels to a point.
+const SCALE: u64 = 4
+
+struct Tier { name: str, color: u32 }
+
+/// Drop tiers, lowest first, deepening from dried to arterial red: under 10 stars, 10+, 100+ and
+/// 1k+, which also glows.
+fn tiers() -> [Tier; 4] {
+    [
+        Tier { name: "dried", color: 0x6b3a42 },
+        Tier { name: "dark", color: 0x8c1a2c },
+        Tier { name: "red", color: 0xc8182f },
+        Tier { name: "bright", color: 0xff2b47 },
+    ]
+}
+
+/// The drop's height, and its image: centred across, DROP_TOP from the top and DROP_TOP + 12 pt
+/// from the bottom, so it sits on the count's cap height, with the rest clear for the top tier's
+/// glow.
+const DROP: f32 = 20.0
+const DROP_TOP: f32 = 6.0
+const DROP_IMAGE_W: u64 = 30
+const DROP_IMAGE_H: u64 = 44
+
+/// Bars are 4 pt wide and 6..32 pt tall in half-point steps, brightening as they grow; a quiet
+/// day is a 5.5 pt droplet.
+const BAR_W: u64 = 4
+const BAR_MIN: f32 = 6.0
+const BAR_MAX: f32 = 32.0
+const STUB: f32 = 5.5
+const BAR_LOW: u32 = 0x8c1a2c
+const BAR_HIGH: u32 = 0xff2b47
+
+/// Blood's mark, `h` tall and centred on `cx`.
+fn drop_shape(cx: f32, y: f32, h: f32) -> Shape {
+    let w = h * 0.69
+    Shape { x: cx - w * 0.5, y, w, h, outline: .Drop(h * 0.05) }
+}
+
+/// The sRGB colour `t` of the way from `a` to `b`, channel by channel.
+pub fn mix_hex(a: u32, b: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let from = ((a >> shift) & 0xff).to_f32()
+        let to = ((b >> shift) & 0xff).to_f32()
+        out = out | (std.f32.round(mix(from, to, t)).to_u32() << shift)
+    }
+    out
+}
+
+/// A plastic drop, `h` tall and centred on `cx`.
+pub fn add_drop(mut p: Picture, cx: f32, y: f32, h: f32, look: Plastic) {
+    let (shape, scale) = (drop_shape(cx, y, h), p.scale)
+    p.add(shape, 0.0) { at => plastic(shape, look, at, scale) }
+}
+
+/// A top-tier drop's glow, which goes under it.
+pub fn add_drop_glow(mut p: Picture, cx: f32, y: f32, h: f32, g: Glow) {
+    let (shape, scale) = (drop_shape(cx, y, h), p.scale)
+    p.add(shape, g.radius * GLOW_REACH) { at => glow(shape, g, at, scale) }
+}
+
+/// A plastic bar with round ends, `w` wide.
+pub fn add_bar(mut p: Picture, x: f32, y: f32, w: f32, h: f32, look: Plastic) {
+    let (shape, scale) = (Shape { x, y, w, h, outline: .Rounded(w * 0.5) }, p.scale)
+    p.add(shape, 0.0) { at => plastic(shape, look, at, scale) }
+}
+
+fn render_drop(color: u32, glows: bool) -> image.Image needs { ui.WindowHost } fails { Fault } {
+    let cx = DROP_IMAGE_W.to_f32() * 0.5
+    let p = Picture.new(SCALE)
+    if glows { add_drop_glow(mut p, cx, DROP_TOP, DROP, Glow { color, radius: 3.0, intensity: 0.8 }) }
+    add_drop(mut p, cx, DROP_TOP, DROP, Plastic { color, dome: 0.4, bevel: DROP * 0.16 })
+    render(p, DROP_IMAGE_W * SCALE, DROP_IMAGE_H * SCALE)?
+}
+
+fn render_bar(height: f32) -> image.Image needs { ui.WindowHost } fails { Fault } {
+    let across = BAR_W.to_f32()
+    let p = Picture.new(SCALE)
+    if height == STUB {
+        add_drop(mut p, across * 0.5, 0.0, height, Plastic { color: BAR_LOW, dome: 0.4, bevel: 1.2 })
+    } else {
+        let color = mix_hex(BAR_LOW, BAR_HIGH, (height - BAR_MIN) / (BAR_MAX - BAR_MIN))
+        add_bar(mut p, 0.0, 0.0, across, height, Plastic { color, dome: 0.3, bevel: 3.2 })
+    }
+    render(p, BAR_W * SCALE, (height * SCALE.to_f32()).to_u64())?
+}
+
+/// Every bar height, the quiet day's first.
+pub fn bar_heights() -> Vec<f32> {
+    let out: Vec<f32> = [STUB]
+    let steps = ((BAR_MAX - BAR_MIN) * 2.0).to_u64()
+    for i in 0..=steps { out.push(BAR_MIN + i.to_f32() * 0.5) }
+    out
+}
+
+fn write_png(path: str, picture: image.Image) needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let png = try { image.png.encode(picture)? } catch { _ => fail fault("encoding $path") }
+    std.sys.Fs.write(path, png)?
+}
+
+fn render_drops(out: str) needs { ui.WindowHost, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let all = tiers()
+    for i in 0..all.len() {
+        let picture = render_drop(all[i].color, i + 1 == all.len())?
+        write_png(std.path.join(out, "drops/drop-${all[i].name}.png"), picture)?
+    }
+}
+
+/// Packs the bars side by side, bottoms aligned, and indexes them by height in half points.
+fn render_bars(out: str) needs { ui.WindowHost, std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let heights = bar_heights()
+    let cell = BAR_W * SCALE
+    let sheet_w = cell * heights.len()
+    let sheet_h = BAR_MAX.to_u64() * SCALE
+    let sheet: Vec<u8> = Vec.filled(sheet_w * sheet_h * 4, 0)
+    let index: Vec<str> = []
+    for i in 0..heights.len() {
+        let bar = render_bar(heights[i])?
+        let (left, h) = (i * cell, bar.h.to_u64())
+        let top = sheet_h - h
+        for y in 0..h {
+            for x in 0..cell * 4 { sheet[((top + y) * sheet_w + left) * 4 + x] = bar.pixels[y * cell * 4 + x] }
+        }
+        let key = if heights[i] == STUB { "stub" } else { "${(heights[i] * 2.0).to_u64()}" }
+        index.push("    \"$key\": [$left, $top, $cell, $h]")
+    }
+    write_png(std.path.join(out, "bars/bars.png"), image.Image { w: sheet_w.to_u32(), h: sheet_h.to_u32(), pixels: sheet })?
+    std.sys.write_text(std.path.join(out, "bars/bars.json"), "{\n  \"scale\": $SCALE,\n  \"bar_width_pt\": $BAR_W,\n  \"sprites\": {\n${std.text.join(index, ",\n")}\n  }\n}\n")?
+}
+
+/// Renders the drop badges and bar sprites.
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(default: "../../assets", value_name: "DIR", help: "Where to write drops/ and bars/")
+    out: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, ui.WindowHost } {
+        cli.run_as<Cli>("badges", "") { c =>
+            try {
+                std.sys.Fs.make_dir_all(std.path.join(c.out, "drops"))?
+                std.sys.Fs.make_dir_all(std.path.join(c.out, "bars"))?
+                render_drops(c.out)?
+                render_bars(c.out)?
+                std.sys.Stdio.eprintln("Wrote ${tiers().len()} drops and ${bar_heights().len()} bars to ${c.out}.")
+                0
+            } catch {
+                Fault { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+                std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); 1 }
+            }
+        }
+    }
+}

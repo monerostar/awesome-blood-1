@@ -1,0 +1,222 @@
+/// Prototype sheets for Blood-styled badges and commit charts. Each sheet shows one direction on
+/// GitHub's dark and light backgrounds: the four star tiers large and at README size, and a 28-day
+/// commit chart at README size and enlarged. Throwaway: the chosen direction, drops, is ../main.blood.
+namespace badges.prototypes
+
+const SHEET_W: f32 = 640.0
+const SHEET_H: f32 = 360.0
+const RED: u32 = 0xdc1f3a
+
+/// A plausible month: quiet days, a few bursts, one 60-commit day that fills the chart.
+const DAYS: [u64; 28] = [0, 0, 1, 3, 0, 0, 7, 12, 4, 0, 0, 2, 19, 30, 8, 0, 0, 1, 5, 44, 60, 22, 3, 0, 0, 9, 14, 6]
+const COUNTS: [str; 4] = ["7", "42", "930", "10.3k"]
+const TIER_LABELS: [str; 4] = ["under 10", "10+", "100+", "1k+"]
+const DROP_COLORS: [u32; 4] = [0x6b3a42, 0x8c1a2c, 0xc8182f, 0xff2b47]
+const NEON_CORES: [u32; 4] = [0x8a2030, 0xff6070, 0xffb0ba, 0xffffff]
+const NEON_INTENSITY: [f32; 4] = [0.35, 0.65, 1.0, 1.6]
+const NEON_HEAT: [f32; 4] = [0.15, 0.4, 0.7, 1.0]
+const VIAL_FILL: [f32; 4] = [0.25, 0.5, 0.75, 1.0]
+const PRINT_BIAS: [f32; 4] = [0.6, 0.2, -0.25, -1.0]
+
+@derive(Copy, Eq)
+pub enum Look {
+    /// Glossy plastic drops in Blood's mark, deepening from dried to arterial red.
+    Drops
+    /// Liquid-metal stars in the classic medal metals, bars cast in red chrome.
+    Molten
+    /// Red neon tubes on black glass plates, brighter with every tier and every commit.
+    Neon
+    /// Glass tubes filled with blood: a tier is how full its vial is, a bar how full its day was.
+    Vials
+    /// blood-lang.org's poster look: halftone stickers with hard shadows, inked in tier by tier.
+    Print
+}
+
+fn Look.title(l: Look) -> str {
+    match l {
+        .Drops => "Drops"
+        .Molten => "Molten"
+        .Neon => "Neon"
+        .Vials => "Vials"
+        .Print => "Print"
+    }
+}
+
+/// 0 to 1 on the README's log scale, where 60 commits fill the bar.
+fn level(commits: u64) -> f32 { badges.smaller(std.f32.log1p(commits.to_f32()) / std.f32.log1p(60.0), 1.0) }
+
+/// A bar's height at README size: a 4 pt stub on quiet days, else 6 to 32.
+fn bar_height(commits: u64) -> f32 { if commits == 0 { 4.0 } else { 6.0 + 26.0 * level(commits) } }
+
+fn rounded(x: f32, y: f32, w: f32, h: f32, radius: f32) -> badges.Shape { badges.Shape { x, y, w, h, outline: .Rounded(radius) } }
+fn star(x: f32, y: f32, size: f32) -> badges.Shape { badges.Shape { x, y, w: size, h: size, outline: .Star(size * 0.025) } }
+
+fn add_panel(mut p: badges.Picture, s: badges.Shape, look: Panel) {
+    let scale = p.scale
+    p.add(s, 0.0) { at => panel(s, look, at, scale) }
+}
+
+fn solid(hex: u32, alpha: f32) -> Panel { Panel { top: Paint { hex, alpha }, bottom: Paint { hex, alpha } } }
+
+fn add_halftone(mut p: badges.Picture, s: badges.Shape, look: Halftone) {
+    let scale = p.scale
+    p.add(s, 0.0) { at => halftone(s, look, at, scale) }
+}
+
+fn add_metal(mut p: badges.Picture, s: badges.Shape, look: Metal) {
+    let scale = p.scale
+    p.add(s, 0.0) { at => liquid_metal(s, look, at, scale) }
+}
+
+/// The black glass behind neon.
+fn add_plate(mut p: badges.Picture, s: badges.Shape) {
+    add_panel(mut p, s, Panel { top: Paint { hex: 0x0b0b0d }, bottom: Paint { hex: 0x141417 }, border: Paint { hex: 0x2c2c33 }, border_width: 0.75 })
+}
+
+fn medal(tier: u64, size: f32) -> Metal {
+    let m = Metal { flow: 0.4, ripple: size * 3.0, bevel: size * 0.22 }
+    if tier == 0 { return Metal { tint: 0x8d949e, light: 0xe8f0ff, contrast: 1.35, iridescence: 0.12, ..m } }
+    if tier == 1 { return Metal { tint: 0xf2b7a2, light: 0xfff0ea, iridescence: 0.05, ..m } }
+    if tier == 3 { return Metal { tint: 0xf3c56b, light: 0xfff4dc, iridescence: 0.0, ..m } }
+    m
+}
+
+/// A glass tube with blood in the bottom `fill` of it; `s` scales README size.
+fn add_vial(mut p: badges.Picture, x: f32, y: f32, w: f32, h: f32, fill: f32, s: f32) {
+    let glass = Panel { top: Paint { hex: 0xffffff, alpha: 0.08 }, bottom: Paint { hex: 0xffffff, alpha: 0.03 }, border: Paint { hex: 0x8b949e, alpha: 0.9 }, border_width: badges.larger(0.5 * s, 0.5) }
+    add_panel(mut p, rounded(x, y, w, h, w * 0.5), glass)
+    let inset = badges.larger(0.75 * s, 0.75)
+    let (iw, ih) = (w - 2.0 * inset, h - 2.0 * inset)
+    if fill > 0.0 {
+        let depth = badges.larger(ih * fill, iw)
+        badges.add_bar(mut p, x + inset, y + inset + ih - depth, iw, depth, badges.Plastic { color: 0xb3122c, roughness: 0.1, dome: 0.3, bevel: iw * 0.6 })
+    }
+    // The glass's highlight, over the blood.
+    let shine = Panel { top: Paint { hex: 0xffffff, alpha: 0.45 }, bottom: Paint { hex: 0xffffff, alpha: 0.0 } }
+    add_panel(mut p, rounded(x + w * 0.22, y + h * 0.1, badges.larger(w * 0.14, 0.5), h * 0.55, w), shine)
+}
+
+/// A tier badge in the `size` pt box at (x, y).
+fn add_tier(mut p: badges.Picture, look: Look, x: f32, y: f32, size: f32, tier: u64) {
+    let cx = x + size * 0.5
+    match look {
+        .Drops => {
+            if tier == 3 { badges.add_drop_glow(mut p, cx, y, size, badges.Glow { color: 0xff2b47, radius: size * 0.3, intensity: 0.8 }) }
+            badges.add_drop(mut p, cx, y, size, badges.Plastic { color: DROP_COLORS[tier], dome: 0.4, bevel: size * 0.16 })
+        }
+        .Molten => add_metal(mut p, star(x, y, size), medal(tier, size))
+        .Neon => {
+            add_plate(mut p, rounded(x - size * 0.12, y - size * 0.12, size * 1.24, size * 1.24, size * 0.24))
+            let tube = star(x + size * 0.14, y + size * 0.14, size * 0.72)
+            let glow = Neon { color: RED, core: NEON_CORES[tier], radius: size * 0.22, intensity: NEON_INTENSITY[tier], hot: NEON_HEAT[tier] }
+            let scale = p.scale
+            p.add(tube, glow.radius * badges.GLOW_REACH) { at => neon(tube, glow, at, scale) }
+        }
+        .Vials => {
+            let (w, s) = (size * 0.36, size / 20.0)
+            let cap = Panel { top: Paint { hex: 0x30363d }, bottom: Paint { hex: 0x1f242b } }
+            add_panel(mut p, rounded(cx - w * 0.5 - 0.5 * s, y, w + s, size * 0.12, 0.8 * s), cap)
+            add_vial(mut p, cx - w * 0.5, y + size * 0.08, w, size * 0.92, VIAL_FILL[tier], s)
+        }
+        .Print => {
+            // A die-cut sticker: an ink keyline round the paper, so it holds its edge on white too.
+            let k = size * 0.05
+            add_panel(mut p, star(x - k, y - k, size + 2.0 * k), solid(0x111111, 1.0))
+            add_panel(mut p, star(x, y, size), solid(0xf4efe6, 1.0))
+            add_halftone(mut p, star(x + size * 0.1, y + size * 0.1, size * 0.8), Halftone { ink: RED, base: 0xf4efe6, cell: size * 0.13, bias: PRINT_BIAS[tier] })
+        }
+    }
+}
+
+/// One day's bar standing on `bottom`; `s` scales README size.
+fn add_day(mut p: badges.Picture, look: Look, x: f32, bottom: f32, s: f32, commits: u64, dark: bool) {
+    let (w, h) = (4.0 * s, bar_height(commits) * s)
+    let bar = rounded(x, bottom - h, w, h, w * 0.5)
+    match look {
+        .Drops => {
+            if commits == 0 {
+                badges.add_drop(mut p, x + w * 0.5, bottom - 5.5 * s, 5.5 * s, badges.Plastic { color: 0x8c1a2c, dome: 0.4, bevel: 1.2 * s })
+            } else {
+                badges.add_bar(mut p, x, bottom - h, w, h, badges.Plastic { color: badges.mix_hex(0x8c1a2c, 0xff2b47, level(commits)), dome: 0.3, bevel: 3.2 * s })
+            }
+        }
+        // A calm, shallow surface, so the studio's dark floor doesn't streak thin bars black.
+        .Molten => add_metal(mut p, bar, Metal { tint: 0xff5a6e, light: 0xfff4f5, bevel: 1.6 * s, dome: 0.25, flow: 0.1, contrast: 0.8, iridescence: 0.0, shared: true })
+        .Neon => {
+            if commits == 0 {
+                add_panel(mut p, bar, solid(RED, 0.35))
+            } else {
+                let (k, scale) = (level(commits), p.scale)
+                let glow = badges.Glow { color: RED, radius: 3.0 * s, intensity: 0.25 + 0.9 * k }
+                p.add(bar, glow.radius * badges.GLOW_REACH) { at => badges.glow(bar, glow, at, scale) }
+                add_panel(mut p, bar, Panel { top: Paint { hex: badges.mix_hex(0xff4d63, 0xffd0d6, k) }, bottom: Paint { hex: RED } })
+            }
+        }
+        .Vials => add_vial(mut p, x, bottom - 32.0 * s, w, 32.0 * s, if commits == 0 { 0.0 } else { bar_height(commits) / 32.0 }, s)
+        .Print => {
+            let tall = if commits == 0 { 3.0 * s } else { h }
+            add_panel(mut p, rounded(x + 0.8 * s, bottom - tall + 0.8 * s, w, tall, 0.4 * s), solid(if dark { 0x000000 } else { 0x111111 }, 1.0))
+            let block = rounded(x, bottom - tall, w, tall, 0.4 * s)
+            if commits == 0 {
+                add_panel(mut p, block, solid(0x5a0d18, 1.0))
+            } else {
+                add_halftone(mut p, block, Halftone { ink: RED, base: 0x5a0d18, cell: 2.0 * s, ramp: std.f32.PI * -0.5, contrast: 1.4, bias: -0.3 })
+            }
+        }
+    }
+}
+
+fn add_chart(mut p: badges.Picture, look: Look, x: f32, bottom: f32, s: f32, dark: bool) {
+    if look is .Neon { add_plate(mut p, rounded(x - 6.0, bottom - 32.0 * s - 6.0, 166.0 * s + 12.0, 32.0 * s + 12.0, 6.0)) }
+    for day in 0..28u64 { add_day(mut p, look, x + day.to_f32() * 6.0 * s, bottom, s, DAYS[day], dark) }
+}
+
+/// One theme's half of a sheet, from `left`.
+fn add_half(mut p: badges.Picture, look: Look, number: u64, left: f32, dark: bool) {
+    let (paper, ink, muted): (u32, u32, u32) = if dark { (0x0d1117, 0xe6edf3, 0x7d8590) } else { (0xffffff, 0x1f2328, 0x59636e) }
+    p.fill(left, 0.0, SHEET_W * 0.5, SHEET_H, paper)
+    p.text("$number · ${look.title()}", .Left, left + 16.0, 24.0, 12.0, true, ink)
+    p.text(if dark { "dark" } else { "light" }, .Right, left + 304.0, 24.0, 9.0, false, muted)
+    for tier in 0..4u64 {
+        let x = left + 28.0 + tier.to_f32() * 76.0
+        add_tier(mut p, look, x, 40.0, 40.0, tier)
+        p.text(TIER_LABELS[tier], .Middle, x + 20.0, 99.0, 9.0, false, muted)
+        add_tier(mut p, look, x, 112.0, 20.0, tier)
+        p.text(COUNTS[tier], .Left, x + 26.0, 127.0, 11.0, true, ink)
+    }
+    p.text("README size", .Left, left + 16.0, 150.0, 9.0, false, muted)
+    add_chart(mut p, look, left + 24.0, 196.0, 1.0, dark)
+    p.text("enlarged", .Left, left + 16.0, 226.0, 9.0, false, muted)
+    add_chart(mut p, look, left + 15.0, 336.0, 1.75, dark)
+}
+
+/// Renders the prototype sheets.
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(default: "../../build/prototypes", value_name: "DIR", help: "Where to write the sheets")
+    out: str,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, ui.WindowHost } {
+        cli.run_as<Cli>("badges-prototypes", "") { c =>
+            try {
+                std.sys.Fs.make_dir_all(c.out)?
+                let looks: [Look; 5] = [.Drops, .Molten, .Neon, .Vials, .Print]
+                for i in 0..looks.len() {
+                    let p = badges.Picture.new(badges.SCALE)
+                    add_half(mut p, looks[i], i + 1, 0.0, true)
+                    add_half(mut p, looks[i], i + 1, SHEET_W * 0.5, false)
+                    let sheet = badges.render(p, SHEET_W.to_u64() * badges.SCALE, SHEET_H.to_u64() * badges.SCALE)?
+                    let path = std.path.join(c.out, "${i + 1}-${std.text.lower(looks[i].title())}.png")
+                    badges.write_png(path, sheet)?
+                    std.sys.Stdio.eprintln("Wrote $path.")
+                }
+                0
+            } catch {
+                badges.Fault { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+                std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("error: $path: $kind"); 1 }
+            }
+        }
+    }
+}

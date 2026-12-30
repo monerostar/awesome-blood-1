@@ -1,0 +1,152 @@
+namespace awesome
+
+fn at(text: str) -> std.time.Timestamp { std.time.parse_rfc3339(text) ?? std.time.Timestamp { ns: 0 } }
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse_bytes(text) ?? .Null }
+
+fn project(category: str, url: str) -> Project {
+    Project { name: "A & B", category: category.clone(), subcategory: .None, url: url.clone(), description: "It's <new>", image: .None }
+}
+
+test "project URLs point at a repository, branch and directory" {
+    let plain = target("https://github.com/ada/engine.git") ?? fail fault("no target")
+    assert plain == Target { owner: "ada", name: "engine", branch: .None, path: .None }
+    let inside = target("https://www.github.com/ada/engine/tree/main/apps/my%20app?tab=readme#top") ?? fail fault("no target")
+    assert inside.branch == .Some("main")
+    assert inside.path == .Some("apps/my app")
+    assert inside.label() == "ada/engine/apps/my app"
+    assert target("https://github.com/ada") is .None
+    assert target("https://example.com/ada/engine") is .None
+}
+
+test "API URLs escape their segments and queries" {
+    assert api_url(["search", "code"], [("q", "\"a/b\" -user:x"), ("page", "2")]) == "https://api.github.com/search/code?q=%22a%2Fb%22%20-user%3Ax&page=2"
+}
+
+test "star counts are shortened" {
+    assert compact(999) == "999"
+    assert compact(1000) == "1k"
+    assert compact(5519) == "5.5k"
+    assert compact(12_345) == "12.3k"
+    assert compact(120_400) == "120k"
+    assert compact(1_200_000) == "1.2m"
+}
+
+test "stars pick a drop" {
+    assert star_tier(0) == "dried"
+    assert star_tier(10) == "dark"
+    assert star_tier(999) == "red"
+    assert star_tier(1000) == "bright"
+}
+
+test "ages count whole days" {
+    let now = at("2026-12-30T12:00:00Z")
+    assert age(at("2026-12-30T01:00:00Z"), now) == "today"
+    assert age(at("2026-12-31T01:00:00Z"), now) == "today"
+    assert age(at("2026-12-29T12:00:00Z"), now) == "1d ago"
+    assert age(at("2026-12-28T12:00:01Z"), now) == "1d ago"
+}
+
+test "bars grow with commits and stop at the top" {
+    assert bar_key(0) == "stub"
+    assert bar_key(1) == "21"
+    assert bar_key(60) == "64"
+    assert bar_key(5000) == "64"
+}
+
+test "chart names are unique" {
+    let taken: Set<str> = Set.new()
+    assert unique_slug("Blood Oath", mut taken) == "blood-oath"
+    assert unique_slug("blood-oath", mut taken) == "blood-oath-2"
+    assert unique_slug("  llama.blood! ", mut taken) == "llama-blood"
+    assert unique_slug("सीखो", mut taken) == "chart"
+}
+
+test "the commits query covers 28 whole UTC days ending today" {
+    let q = commits_query(Target { owner: "ada", name: "engine", branch: .None, path: .Some("a\"b") }, "main", at("2026-12-30T12:00:00Z"))
+    assert q.contains("d0: history(since: \"2026-12-03T00:00:00Z\", until: \"2026-12-04T00:00:00Z\", path: \"a\\\"b\")")
+    assert q.contains("d27: history(since: \"2026-12-30T00:00:00Z\", until: \"2026-12-31T00:00:00Z\"")
+    assert !q.contains("d28:")
+}
+
+test "a card escapes text and hides the Blood repository's stars" {
+    let now = at("2026-12-30T12:00:00Z")
+    let meta = Meta { stars: .Some(1), release: .Some(Release { tag: "v1", published: .Some(at("2026-12-29T00:00:00Z")) }) }
+    let shown = render_card(Card { project: project("Programs", "https://github.com/ada/engine"), meta: meta.clone(), chart: .None }, 56, now)
+    assert shown.contains("<b>A &amp; B</b>")
+    assert shown.contains("It&#x27;s &lt;new&gt;")
+    assert shown.contains("drop-dried.png\" height=\"44\" align=\"middle\" alt=\"1 star\"> <b>1</b>")
+    assert shown.contains("<code>v1</code> 1d ago")
+    let official = render_card(Card { project: project("Programs", "https://github.com/anomalyco/blood/tree/HEAD/apps/x"), meta, chart: .None }, 56, now)
+    assert !official.contains("assets/drops/")
+    assert official.contains("assets/blood-mark.svg")
+}
+
+test "URIs need a scheme, a host and escaped characters" {
+    assert is_uri("https://example.com/a%20b?c=d#e")
+    assert !is_uri("example.com/a")
+    assert !is_uri("https://")
+    assert !is_uri("https://example.com/a b")
+    assert !is_uri("https://example.com/%2")
+    assert !is_uri("https://example.com/सी")
+}
+
+const SCHEMA: str = r##"{"type":"object","additionalProperties":false,"required":["projects"],"properties":{"projects":{"type":"array","items":{"$ref":"#/$defs/project"}}},"$defs":{"project":{"type":"object","additionalProperties":false,"required":["name","category"],"properties":{"name":{"type":"string","minLength":1},"category":{"enum":["Programs","Libraries"]},"subcategory":{"enum":["Games","Media"]},"url":{"type":"string","format":"uri","pattern":"^https://"}},"allOf":[{"if":{"not":{"properties":{"category":{"const":"Programs"}},"required":["category"]}},"then":{"not":{"required":["subcategory"]}}}]}}}"##
+
+fn complaints(document: str) -> Vec<str> fails { Fault } {
+    [v.path.clone() for v in violations(json(SCHEMA), json(document))?]
+}
+
+test "a document that follows its schema has no violations" {
+    assert complaints(r#"{"projects":[{"name":"a","category":"Programs","subcategory":"Games","url":"https://x.y"},{"name":"b","category":"Libraries"}]}"#)?.is_empty()
+}
+
+test "each broken rule is reported where it is" {
+    assert complaints(r#"{}"#)? == [""]
+    assert complaints(r#"{"projects":[],"more":1}"#)? == [""]
+    assert complaints(r#"{"projects":[{"name":"","category":"Programs"}]}"#)? == ["/projects/0/name"]
+    assert complaints(r#"{"projects":[{"name":"a","category":"Other"}]}"#)? == ["/projects/0/category"]
+    assert complaints(r#"{"projects":[{"name":1,"category":"Programs"}]}"#)? == ["/projects/0/name"]
+    assert complaints(r#"{"projects":[{"name":"a","category":"Programs","url":"http://x.y"}]}"#)? == ["/projects/0/url"]
+    assert complaints(r#"{"projects":[{"name":"a","category":"Libraries","subcategory":"Games"}]}"#)? == ["/projects/0"]
+}
+
+test "an unknown schema keyword is refused" {
+    let refused = try violations(json(r#"{"maxLength":3}"#), json("\"abcd\""))
+    assert refused.is_err()
+}
+
+test "projects sort by the schema's order, then name, and keep unknown fields" {
+    let text = r#"{"projects":[{"name":"b","category":"Libraries"},{"name":"C","category":"Programs","subcategory":"Media"},{"name":"d","category":"Programs","subcategory":"Games","extra":[1.50]},{"name":"A","category":"Libraries"}]}"#
+    let sorted = sorted_projects(text, json(r##"{"$defs":{"project":{"properties":{"category":{"enum":["Programs","Libraries"]},"subcategory":{"enum":["Games","Media"]}}}}}"##))?
+    let order = [p.get("name")?.as_str() ?? "" for p in elements(json(sorted).get("projects")?) ?? []]
+    assert order == ["d", "C", "A", "b"]
+    assert sorted.contains("1.50")
+    assert sorted.ends_with("}\n")
+}
+
+test ".env values lose their quotes" {
+    assert dotenv_value("# note\nexport OTHER=1\nGITHUB_TOKEN = \"abc\"\n", "GITHUB_TOKEN") == .Some("abc")
+    assert dotenv_value("X=1", "GITHUB_TOKEN") is .None
+}
+
+test "rate limits wait at least the backoff and at most two minutes" {
+    let limited = http.ClientResponse { status: 403 }
+    assert rate_limit_wait(limited, 0, 0.0) == .Some(10.0)
+    assert rate_limit_wait(limited, 2, 0.0) == .Some(40.0)
+    assert rate_limit_wait(limited, 4, 0.0) == .Some(120.0)
+    assert rate_limit_wait(http.ClientResponse { status: 500 }, 0, 0.0) is .None
+    let headers = http.ClientHeaders.new()
+    headers.set("X-RateLimit-Remaining", "0")?
+    headers.set("X-RateLimit-Reset", "1050")?
+    assert rate_limit_wait(http.ClientResponse { status: 429, headers }, 0, 1000.0) == .Some(51.0)
+}
+
+test "the discovery report lists users first and escapes cells" {
+    let repo = Repository { full_name: "ada/engine", html_url: "https://github.com/ada/engine", description: .Some("a|b\nc"), stargazers_count: 5, archived: false, fork: false, default_branch: "main", pushed_at: .Some("2026-12-29T00:00:00Z") }
+    let report = render_report([Candidate { repo, matches: [Match { label: "Blood package", uses_blood: true, files: [] }] }], ["Blood source"])
+    assert report.contains("These searches failed: Blood source.")
+    assert report.contains("## Uses Blood (1)")
+    assert report.contains("| [ada/engine](https://github.com/ada/engine) | 5 | 2026-12-29 | a\\|b c | Blood package |")
+    assert !report.contains("Only mentions Blood")
+}

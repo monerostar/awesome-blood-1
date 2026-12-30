@@ -1,0 +1,56 @@
+namespace badges
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "a rounded bar's distance is zero on its edge and negative inside" {
+    let bar = Shape { x: 2.0, y: 1.0, w: 4.0, h: 10.0, outline: .Rounded(2.0) }
+    assert near(bar.distance(Vec2 { x: 4.0, y: 1.0 }), 0.0)
+    assert near(bar.distance(Vec2 { x: 4.0, y: 6.0 }), -2.0)
+    assert near(bar.distance(Vec2 { x: 9.0, y: 6.0 }), 3.0)
+}
+
+test "a drop points up" {
+    let drop = drop_shape(10.0, 0.0, 20.0)
+    // Near the top only the middle is inside; near the bottom the body is wide.
+    assert drop.distance(Vec2 { x: 10.0, y: 2.0 }) < 0.0
+    assert drop.distance(Vec2 { x: 14.0, y: 2.0 }) > 0.0
+    assert drop.distance(Vec2 { x: 14.0, y: 13.0 }) < 0.0
+}
+
+test "plastic covers the shape and nothing else, and stays within white" {
+    let bar = Shape { x: 0.0, y: 0.0, w: 4.0, h: 10.0, outline: .Rounded(2.0) }
+    let look = Plastic { color: 0xff2b47, dome: 0.3, bevel: 3.2 }
+    let inside = plastic(bar, look, Vec2 { x: 2.0, y: 5.0 }, 4.0)
+    assert inside.a == 1.0
+    assert inside.r > inside.g && inside.r <= 1.0
+    assert plastic(bar, look, Vec2 { x: 0.1, y: 0.1 }, 4.0).a == 0.0
+}
+
+test "a glow fades out by its reach" {
+    let bar = Shape { x: 0.0, y: 0.0, w: 4.0, h: 10.0, outline: .Rounded(2.0) }
+    let g = Glow { color: 0xff2b47, radius: 3.0, intensity: 0.8 }
+    let close = glow(bar, g, Vec2 { x: 5.0, y: 5.0 }, 4.0)
+    let far = glow(bar, g, Vec2 { x: 9.0, y: 5.0 }, 4.0)
+    assert close.a > far.a && far.a > 0.0
+    assert glow(bar, g, Vec2 { x: 4.0 + 3.0 * GLOW_REACH, y: 5.0 }, 4.0).a == 0.0
+}
+
+test "bar heights step by half points from the droplet to the top" {
+    let heights = bar_heights()
+    assert heights.len() == 54
+    assert heights[0] == STUB && heights[1] == BAR_MIN && heights[2] == 6.5
+    assert heights[53] == BAR_MAX
+}
+
+test "colours mix channel by channel" {
+    assert mix_hex(0x8c1a2c, 0xff2b47, 0.0) == 0x8c1a2c
+    assert mix_hex(0x8c1a2c, 0xff2b47, 1.0) == 0xff2b47
+    assert mix_hex(0x000000, 0xff8040, 0.5) == 0x804020
+}
+
+test "coverage is divided out of stored colours" {
+    assert straight(120, 255) == 120
+    assert straight(120, 0) == 0
+    // Half of white's light, stored at half coverage, is white.
+    assert straight(188, 128) >= 253
+}

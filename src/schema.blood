@@ -1,0 +1,181 @@
+/// Checks JSON against the part of JSON Schema (draft 2020-12) that this repository's schemas use.
+/// A keyword it doesn't know is an error rather than ignored, so a schema can't quietly ask for
+/// more than is checked.
+namespace awesome
+
+/// What a schema found wrong: where in the document, and what.
+@derive(Eq, Show)
+pub struct Violation { pub path: str, pub message: str }
+
+/// Keywords that describe a schema without constraining a document.
+priv fn is_annotation(key: str) -> bool {
+    key == "$$schema" || key == "$$id" || key == "$$defs" || key == "title" || key == "description" || key == "default"
+}
+
+priv fn quoted(text: str) -> str { std.json.encode<str>(text) }
+
+priv fn type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null"
+        .Bool { .. } => "boolean"
+        .Number { .. } => "number"
+        .Str { .. } => "string"
+        .List { .. } => "array"
+        .Object { .. } => "object"
+    }
+}
+
+/// The definition a local `$ref` such as `#/$defs/project` names.
+priv fn resolve_ref(root: std.json.Value, target: str) -> std.json.Value fails { Fault } {
+    if !target.starts_with("#/") { fail fault("unsupported $$ref $target") }
+    let at = root.clone()
+    let path: str = target[2..].clone()
+    for part in path.split("/") {
+        at = at.get(part) ?? fail fault("$$ref $target does not resolve")
+    }
+    at
+}
+
+priv fn list_of(v: std.json.Value, keyword: str) -> Vec<std.json.Value> fails { Fault } {
+    elements(v) ?? fail fault("`$keyword` is not an array")
+}
+
+/// Whether `text` is an absolute RFC 3986 URI: a scheme, then only characters a URI may hold, with
+/// whole percent escapes, and a host after `//`.
+pub fn is_uri(text: str) -> bool {
+    let bytes: [u8] = text
+    let colon = text.find(":") ?? return false
+    if colon == 0 { return false }
+    for i in 0..colon {
+        let c = bytes[i]
+        let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let other = (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !letter && (i == 0 || !other) { return false }
+    }
+    let hashes: u64 = 0
+    for i in colon + 1..bytes.len() {
+        let c = bytes[i]
+        if c == '%' {
+            if i + 2 >= bytes.len() || !is_hex(bytes[i + 1]) || !is_hex(bytes[i + 2]) { return false }
+            continue
+        }
+        if c == '#' { hashes += 1 }
+        if c <= ' ' || c >= 127 || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' { return false }
+    }
+    if hashes > 1 { return false }
+    let rest = text[colon + 1..]
+    if !rest.starts_with("//") { return true }
+    let host = rest[2..]
+    !(host.is_empty() || host.starts_with("/") || host.starts_with("?") || host.starts_with("#"))
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+priv fn matches_pattern(text: str, pattern: str) -> bool fails { Fault } {
+    let m = try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch { regex.Refused { .. } => fail fault("schema: unsupported pattern $pattern") }
+    regex.is_match(m, text)
+}
+
+priv fn holds(root: std.json.Value, schema: std.json.Value, v: std.json.Value) -> bool fails { Fault } {
+    let found: Vec<Violation> = []
+    check_value(root, schema, v, "", mut found)?
+    found.is_empty()
+}
+
+/// Appends what `schema` finds wrong with `v`, which sits at `path` in its document.
+priv fn check_value(root: std.json.Value, schema: std.json.Value, v: std.json.Value, path: str, mut out: Vec<Violation>) fails { Fault } {
+    let .Some(rules) = members(schema) else { fail fault("schema: expected an object") }
+    for field in rules {
+        let rule = field.value
+        let key = field.key.clone()
+        if is_annotation(key) { continue }
+        // The pair of `if` reads this; `format` and the string rules below skip other types.
+        if key == "then" { continue }
+        if key == "$$ref" {
+            check_value(root, resolve_ref(root, rule.as_str() ?? "")?, v, path, mut out)?
+        } else if key == "type" {
+            let want = rule.as_str() ?? fail fault("schema: `type` is not a string")
+            if type_name(v) != want { out.push(Violation { path: path.clone(), message: "${v.encode()} is not of type ${quoted(want)}" }) }
+        } else if key == "enum" {
+            let allowed = [a.encode() for a in list_of(rule, key)?]
+            if !allowed.contains(v.encode()) { out.push(Violation { path: path.clone(), message: "${v.encode()} is not one of ${std.text.join(allowed, ", ")}" }) }
+        } else if key == "const" {
+            if rule.encode() != v.encode() { out.push(Violation { path: path.clone(), message: "${rule.encode()} was expected" }) }
+        } else if key == "required" {
+            if v.is_object() {
+                for name in list_of(rule, key)? {
+                    let want = name.as_str() ?? ""
+                    if v.get_view(want) is .None { out.push(Violation { path: path.clone(), message: "${quoted(want)} is a required property" }) }
+                }
+            }
+        } else if key == "properties" {
+            if v.is_object() {
+                let .Some(named) = members(rule) else { fail fault("schema: `properties` is not an object") }
+                for r in named {
+                    if v.get_view(r.key) is .Some(child) { check_value(root, r.value, child, "$path/${r.key}", mut out)? }
+                }
+            }
+        } else if key == "additionalProperties" {
+            if rule.as_bool() != .Some(false) { fail fault("schema: only `additionalProperties: false` is supported") }
+            if members(v) is .Some(given) {
+                for g in given {
+                    let known = if schema.get_view("properties") is .Some(p) { p.get_view(g.key) is .Some(_) } else { false }
+                    if !known { out.push(Violation { path: path.clone(), message: "additional property ${quoted(g.key)} is not allowed" }) }
+                }
+            }
+        } else if key == "items" {
+            if elements(v) is .Some(items) {
+                for i in 0..items.len() { check_value(root, rule, items[i], "$path/$i", mut out)? }
+            }
+        } else if key == "minLength" {
+            let least = rule.as_u64() ?? fail fault("schema: `minLength` is not a count")
+            if v.as_str() is .Some(text) {
+                let count: u64 = 0
+                for _ in text.chars() { count += 1 }
+                if count < least { out.push(Violation { path: path.clone(), message: "${quoted(text)} is shorter than $least character(s)" }) }
+            }
+        } else if key == "pattern" {
+            let pattern = rule.as_str() ?? fail fault("schema: `pattern` is not a string")
+            if v.as_str() is .Some(text) {
+                if !matches_pattern(text, pattern)? { out.push(Violation { path: path.clone(), message: "${quoted(text)} does not match ${quoted(pattern)}" }) }
+            }
+        } else if key == "format" {
+            if rule.as_str() != .Some("uri") { fail fault("schema: only the `uri` format is supported") }
+            if v.as_str() is .Some(text) {
+                if !is_uri(text) { out.push(Violation { path: path.clone(), message: "${quoted(text)} is not a \"uri\"" }) }
+            }
+        } else if key == "allOf" {
+            for part in list_of(rule, key)? { check_value(root, part, v, path, mut out)? }
+        } else if key == "not" {
+            if holds(root, rule, v)? { out.push(Violation { path: path.clone(), message: "${v.encode()} should not match ${rule.encode()}" }) }
+        } else if key == "if" {
+            if schema.get_view("then") is .Some(then) {
+                if holds(root, rule, v)? { check_value(root, then, v, path, mut out)? }
+            }
+        } else {
+            fail fault("schema: unsupported keyword `$key`")
+        }
+    }
+}
+
+/// Everything `schema` finds wrong with `document`.
+pub fn violations(schema: std.json.Value, document: std.json.Value) -> Vec<Violation> fails { Fault } {
+    let out: Vec<Violation> = []
+    check_value(schema, schema, document, "", mut out)?
+    out
+}
+
+/// Validates projects.json and ignored.json against their JSON Schemas, formats included.
+fn run_validate() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let valid = true
+    for name in ["projects", "ignored"] {
+        let found = violations(read_json("$name.schema.json")?, read_json("$name.json")?)?
+        if found.is_empty() {
+            print_line("$name.json is valid.")?
+            continue
+        }
+        valid = false
+        for v in found { std.sys.Stdio.eprintln("$name.json${v.path}: ${v.message}") }
+    }
+    if valid { 0 } else { 1 }
+}

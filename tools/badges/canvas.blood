@@ -1,0 +1,133 @@
+/// Draws with `ui` into an offscreen surface and reads the pixels back.
+namespace badges
+
+/// What stopped the renderer, as the message to print.
+@derive(Eq, Show)
+pub struct Fault { pub message: str }
+
+pub fn fault(message: str) -> Fault { Fault { message: message.clone() } }
+
+/// `ui` draws offscreen at two pixels to its point.
+const PIXELS_PER_POINT: f32 = 2.0
+
+/// `ui` needs a message type; nothing sends one.
+@derive(Copy, Eq)
+enum Msg { Unused }
+
+/// Which part of a line of text sits at the point it is placed by.
+@derive(Copy, Eq)
+pub enum Anchor { Left, Middle, Right }
+
+/// A line of text, placed by a point on its baseline.
+struct Label { text: str, anchor: Anchor, x: f32, baseline: f32, size: f32, bold: bool, color: ui.Color }
+
+/// What to draw, at `scale` pixels to each of its points: triangles in the order added, then text.
+pub struct Picture { scale: f32, tris: Vec<ui.engine.TriInst>, labels: Vec<Label> }
+
+pub fn Picture.new(scale: u64) -> Picture { Picture { scale: scale.to_f32(), tris: [], labels: [] } }
+
+/// Neighbouring triangles share their edges exactly instead of each blending over them.
+const SHARP: u32 = 56
+
+/// Fills a rectangle with one opaque sRGB colour.
+pub fn Picture.fill(mut p: Picture, x: f32, y: f32, w: f32, h: f32, hex: u32) {
+    let k = p.scale / PIXELS_PER_POINT
+    let ink = opaque(hex)
+    let (x0, y0, x1, y1) = (x * k, y * k, (x + w) * k, (y + h) * k)
+    p.tris.push(ui.engine.tri_solid(x0, y0, x1, y0, x0, y1, ink, 1.0, ui.engine.NO_CLIP, SHARP))
+    p.tris.push(ui.engine.tri_solid(x1, y0, x1, y1, x0, y1, ink, 1.0, ui.engine.NO_CLIP, SHARP))
+}
+
+fn opaque(hex: u32) -> ui.Color { ui.Color.srgb((hex >> 16).to_u8(), (hex >> 8).to_u8(), hex.to_u8(), 1.0) }
+
+pub fn Picture.text(mut p: Picture, text: str, anchor: Anchor, x: f32, baseline: f32, size: f32, bold: bool, hex: u32) {
+    let k = p.scale / PIXELS_PER_POINT
+    p.labels.push(Label { text: text.clone(), anchor, x: x * k, baseline: baseline * k, size: size * k, bold, color: opaque(hex) })
+}
+
+/// Lays `light` over the picture within `pad` points of `s`. The mesh has a vertex on every
+/// pixel's centre, so the GPU's interpolation passes through exactly the light computed there.
+pub fn Picture.add(mut p: Picture, s: Shape, pad: f32, light: Vec2 -> Light) {
+    let left = std.f32.floor(larger(s.x - pad, 0.0) * p.scale)
+    let top = std.f32.floor(larger(s.y - pad, 0.0) * p.scale)
+    let w = std.f32.ceil((s.x + s.w + pad) * p.scale - left).to_u64()
+    let h = std.f32.ceil((s.y + s.h + pad) * p.scale - top).to_u64()
+    let across = w + 1
+    let colors: Vec<ui.Color> = Vec.with_capacity(across * (h + 1))
+    for y in 0..=h {
+        for x in 0..=w {
+            let c = light(Vec2 { x: (left + x.to_f32() + 0.5) / p.scale, y: (top + y.to_f32() + 0.5) / p.scale })
+            colors.push(ui.Color { r: c.r, g: c.g, b: c.b, a: c.a })
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let (a, b) = (colors[y * across + x], colors[y * across + x + 1])
+            let (c, d) = (colors[(y + 1) * across + x], colors[(y + 1) * across + x + 1])
+            if a.a <= 0.0 && b.a <= 0.0 && c.a <= 0.0 && d.a <= 0.0 { continue }
+            let (x0, y0) = ((left + x.to_f32() + 0.5) / PIXELS_PER_POINT, (top + y.to_f32() + 0.5) / PIXELS_PER_POINT)
+            let (x1, y1) = (x0 + 1.0 / PIXELS_PER_POINT, y0 + 1.0 / PIXELS_PER_POINT)
+            p.tris.push(ui.engine.tri_inst(x0, y0, x1, y0, x0, y1, a, b, c, 1.0, ui.engine.NO_CLIP, SHARP))
+            p.tris.push(ui.engine.tri_inst(x1, y0, x1, y1, x0, y1, b, d, c, 1.0, ui.engine.NO_CLIP, SHARP))
+        }
+    }
+}
+
+/// How far a line's top is above its baseline, in text sizes.
+const ASCENT: f32 = 0.95
+
+fn draw(p: Picture, mut v: ui.View<Msg>) {
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.col("mesh", ui.Box { h: .Fill }) { mut v => v.tris(p.tris.view_of()) }
+        for i in 0..p.labels.len() {
+            let l = p.labels[i]
+            let font = ui.Font { size_pt: l.size, face: if l.bold { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR } }
+            let width = v.measure_text(l.text, font)
+            let left = match l.anchor {
+                .Left => l.x
+                .Middle => l.x - width * 0.5
+                .Right => l.x - width
+            }
+            let pad = ui.Insets { left, top: l.baseline - l.size * ASCENT }
+            v.col_ix(i, ui.Box { h: .Fill, pad }) { mut v =>
+                v.text("text", l.text, v.style(ui.Style { color: .Some(l.color), font }))
+            }
+        }
+    }
+}
+
+/// `p` drawn on a clear surface of `w` by `h` pixels.
+pub fn render(p: Picture, w: u64, h: u64) -> image.Image needs { ui.WindowHost } fails { Fault } {
+    let (vw, vh) = (w.to_f32() / PIXELS_PER_POINT, h.to_f32() / PIXELS_PER_POINT)
+    let window = ui.Window.open(vw, vh, "badges", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless {})
+    if !window.is_open() { fail fault("no GPU to draw with") }
+    defer window.close()
+    let scene = ui.Scene.open<Msg>(64, vw, vh)
+    let kind = scene.step_host_with(p, mut window, draw)
+    let _ = window.present_offscreen(mut scene, kind, false)
+
+    let size = window.pixel_size()
+    if size.w.to_u64() != w || size.h.to_u64() != h { fail fault("asked for ${w}x$h pixels and got ${size.w}x${size.h}") }
+    let bgra: Vec<u8> = Vec.filled(size.byte_len(), 0)
+    let into: [u8] = bgra.view_of_mut()
+    let read = window.read_pixels(mut into)
+    if read != bgra.len() { fail fault("reading the surface back failed") }
+
+    let pixels: Vec<u8> = Vec.with_capacity(bgra.len())
+    for i in 0..w * h {
+        let alpha = bgra[i * 4 + 3]
+        pixels.push(straight(bgra[i * 4 + 2], alpha))
+        pixels.push(straight(bgra[i * 4 + 1], alpha))
+        pixels.push(straight(bgra[i * 4], alpha))
+        pixels.push(alpha)
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels }
+}
+
+/// One sRGB channel of the colour `ui` stored, with the coverage divided out in linear light.
+pub fn straight(channel: u8, alpha: u8) -> u8 {
+    if alpha == 255 { return channel }
+    if alpha == 0 { return 0 }
+    let light = color.from_srgb_u8(channel) / (alpha.to_f32() / 255.0)
+    color.to_srgb_u8(if light > 1.0 { 1.0 } else { light })
+}

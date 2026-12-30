@@ -1,0 +1,123 @@
+/// Publishes the generated README and charts, and guards against hand edits to the README.
+namespace awesome
+
+priv const ATTEMPTS: u64 = 3
+priv const BOT_NAME: str = "user.name=github-actions[bot]"
+priv const BOT_EMAIL: str = "user.email=41898282+github-actions[bot]@users.noreply.github.com"
+
+/// Runs git in `dir` and returns how it ended, whatever its exit code.
+priv fn git_output(dir: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { Fault } {
+    let cmd = std.sys.command("git")
+    for a in ["-C", dir.clone(), "-c", BOT_NAME.clone(), "-c", BOT_EMAIL.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    try { std.sys.Process.run(cmd)? } catch {
+        std.sys.Nonzero { output } => output.clone()
+        std.sys.IoError { kind, .. } => fail fault("running git: $kind")
+    }
+}
+
+/// Runs git in `dir` and returns what it printed.
+fn git(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Fault } {
+    let out = git_output(dir, args)?
+    if !(out.status is .Code(0)) { fail fault("git ${args[0]} failed: ${out.stderr.trim()}") }
+    out.stdout.trim()
+}
+
+/// Whether `git diff --quiet` finds a change.
+priv fn differs(dir: str, args: Vec<str>) -> bool needs { std.sys.Process } fails { Fault } {
+    let out = git_output(dir, args)?
+    match out.status {
+        .Code(0) => false
+        .Code(1) => true
+        _ => fail fault("git diff failed: ${out.stderr.trim()}")
+    }
+}
+
+/// Puts the checkout at `dir` on the newest main and returns that commit. It discards local
+/// changes: a stale README is generated again rather than rebased.
+fn sync_main(dir: str) -> str needs { std.sys.Process } fails { Fault } {
+    let _ = git(dir, ["fetch", "--quiet", "origin", "main"])?
+    let _ = git(dir, ["reset", "--quiet", "--hard", "origin/main"])?
+    git(dir, ["rev-parse", "HEAD"])?
+}
+
+/// Replaces the `assets` branch with build/charts. Charts change every day, so the branch holds one
+/// commit without a parent instead of accumulating history.
+priv fn publish_charts(dir: str) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let from = std.path.join(dir, "build/charts")
+    let branch = std.path.join(dir, "build/assets-branch")
+    let to = std.path.join(branch, "charts")
+    let copied: u64 = 0
+    try {
+        if std.sys.Fs.exists(branch)? { std.sys.Fs.remove_tree(branch)? }
+        std.sys.Fs.make_dir_all(to)?
+        for entry in std.sys.Fs.list(from)? {
+            if entry.name.ends_with(".png") {
+                copied += 1
+                std.sys.Fs.write(std.path.join(to, entry.name), std.sys.Fs.read(std.path.join(from, entry.name))?)?
+            }
+        }
+    } catch { std.sys.IoError { kind, path } => fail fault("copying charts: $path: $kind") }
+    if copied == 0 { fail fault("no charts to publish; is GITHUB_TOKEN set?") }
+    let _ = git(branch, ["init", "--quiet", "--initial-branch=assets"])?
+    let _ = git(branch, ["add", "--all"])?
+    let _ = git(branch, ["commit", "--quiet", "-m", "Activity charts"])?
+    // Pushed from the checkout, which already holds the credentials for origin.
+    let _ = git(dir, ["fetch", "--quiet", branch, "assets"])?
+    let _ = git(dir, ["push", "--quiet", "--force", "origin", "FETCH_HEAD:refs/heads/assets"])?
+}
+
+@derive(Copy, Eq, Show)
+pub enum Delivery {
+    /// The README on main is already this one.
+    Current
+    Published
+    /// Main moved past the commit this README was generated from.
+    Raced
+}
+
+/// Commits and pushes the README generated on top of `base`, after the charts it links.
+fn deliver(dir: str, base: str) -> Delivery needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    if !differs(dir, ["diff", "--quiet", "--", "README.md"])? { return .Current }
+    publish_charts(dir)?
+    let _ = git(dir, ["add", "README.md"])?
+    let _ = git(dir, ["commit", "--quiet", "-m", "Update README.md"])?
+    let push = git_output(dir, ["push", "--quiet", "origin", "HEAD:main"])?
+    if push.status is .Code(0) { return .Published }
+    let _ = git(dir, ["fetch", "--quiet", "origin", "main"])?
+    if git(dir, ["rev-parse", "origin/main"])? == base {
+        fail fault("push failed without main advancing; not retrying: ${push.stderr.trim()}")
+    }
+    .Raced
+}
+
+fn run_publish() -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    // It resets the checkout, so it only runs where the checkout is disposable.
+    if std.sys.Env.var("GITHUB_ACTIONS") != .Some("true") { fail fault("publish discards local changes, so it only runs in GitHub Actions") }
+    let dir = root()
+    for attempt in 1..=ATTEMPTS {
+        let base = sync_main(dir)?
+        if run_validate()? != 0 { return 1 }
+        if run_readme(false)? != 0 { return 1 }
+        match deliver(dir, base)? {
+            .Current => { print_line("README.md is already current.")?; return 0 }
+            .Published => { print_line("Published README.md.")?; return 0 }
+            .Raced => print_line("main advanced during generation (attempt $attempt of $ATTEMPTS).")?
+        }
+    }
+    fail fault("main kept advancing; the README update ran out of attempts")
+}
+
+/// Whether HEAD changes README.md since it left origin's `base` branch.
+fn edits_readme(dir: str, base: str) -> bool needs { std.sys.Process } fails { Fault } {
+    differs(dir, ["diff", "--quiet", "origin/$base...HEAD", "--", "README.md"])?
+}
+
+fn run_check_readme_untouched(base: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    if edits_readme(root(), base)? {
+        std.sys.Stdio.eprintln("::error::README.md is generated. Pull Requests should only edit `projects.json`.")
+        return 1
+    }
+    print_line("README.md is untouched.")?
+    0
+}

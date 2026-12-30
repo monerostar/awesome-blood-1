@@ -1,16 +1,24 @@
 # Badge renderer
 
 Renders the plastic drop badges (`assets/drops/`) and the bar chart sprite sheet (`assets/bars/`)
-with Rune's rune-fx effects, headless. Run it only when the look changes; the README workflow
-assembles each project's chart from the committed sprites on a plain CPU.
+with Blood's own [`ui`](https://github.com/anomalyco/blood/tree/HEAD/pkg/ui) package, offscreen. Run
+it only when the look changes; the README workflow assembles each project's chart from the committed
+sprites on a plain CPU.
 
 ```sh
-tools/badges/render.sh
+cd tools/badges
+blood run badges.main
 ```
 
-It clones Rune at the revision pinned in `render.sh`, applies `rune-fx-shapes.patch` (Blood's
-drop and a five-point star in rune-fx's shape SDF, selected by negative radii) and builds `main.rs` as a rune-fx
-example. Needs Rust and a GPU: Metal on macOS, Vulkan or DX12 elsewhere.
+Needs Blood and what `ui` needs to draw: the Xcode Command Line Tools on macOS, or a Vulkan driver
+and `wgpu-native` on Linux.
 
-`main.rs`, `ui.rs`, `ui.wgsl` and `resolve.wgsl` are adapted from rune-fx's gallery example and,
-with the patch, are MIT-licensed by Anomaly; see [`LICENSE`](LICENSE).
+- `light.blood` works out the light at a point: the shapes' signed distances, plastic and glow.
+- `canvas.blood` turns that into a `ui` triangle mesh with a vertex on every pixel's centre, draws it
+  on a clear headless surface and reads the pixels back.
+- `main.blood` holds the badges themselves: colours, sizes and the sprite sheet.
+- `prototypes/` draws the sheets the look was chosen from, into `build/prototypes`:
+  `blood run badges.prototypes.main`.
+
+The shapes and lighting are ported from Rune's rune-fx shaders and are MIT-licensed by Anomaly; see
+[`LICENSE`](LICENSE).

@@ -4,6 +4,6 @@
 - [ ] I validated and sorted the project data.
 
 ```sh
-cargo run --quiet -- validate
-cargo run --quiet -- sort --check
+blood run awesome.main -- validate
+blood run awesome.main -- sort --check
 ```

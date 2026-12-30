@@ -1,0 +1,118 @@
+namespace awesome
+
+fn put(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(std.path.join(dir, name), text)? }
+
+/// A bare origin whose main has a README, and two clones of it: `work` and `other`.
+fn set_up(top: str) needs { std.sys.Fs, std.sys.Process } fails { Fault, std.sys.IoError } {
+    let _ = git(top, ["init", "--quiet", "--bare", "--initial-branch=main", "origin.git"])?
+    for name in ["work", "other"] { let _ = git(top, ["clone", "--quiet", "origin.git", name.clone()])? }
+    let work = std.path.join(top, "work")
+    let _ = git(work, ["checkout", "--quiet", "-B", "main"])?
+    put(work, "README.md", "old\n")?
+    put(work, ".gitignore", "build/\n")?
+    let _ = git(work, ["add", "--all"])?
+    let _ = git(work, ["commit", "--quiet", "-m", "Start"])?
+    let _ = git(work, ["push", "--quiet", "origin", "HEAD:main"])?
+    std.sys.Fs.make_dir_all(std.path.join(work, "build/charts"))?
+    put(work, "build/charts/a.png", "chart")?
+}
+
+test "publishing pushes the README and replaces the charts branch" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let top = t.path().clone()
+        set_up(top)?
+        let (work, origin) = (std.path.join(top, "work"), std.path.join(top, "origin.git"))
+        assert deliver(work, sync_main(work)?)? == .Current
+        for text in ["one\n", "two\n"] {
+            let base = sync_main(work)?
+            put(work, "README.md", text)?
+            assert deliver(work, base)? == .Published
+        }
+        assert git(origin, ["show", "main:README.md"])? == "two"
+        assert git(origin, ["show", "assets:charts/a.png"])? == "chart"
+        assert git(origin, ["rev-list", "--count", "assets"])? == "1"
+        assert git(origin, ["rev-list", "--count", "main"])? == "3"
+        assert git(origin, ["log", "-1", "--format=%an", "main"])? == "github-actions[bot]"
+    }
+}
+
+test "publishing notices that main advanced, and succeeds from the new main" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let top = t.path().clone()
+        set_up(top)?
+        let (work, other) = (std.path.join(top, "work"), std.path.join(top, "other"))
+        let base = sync_main(work)?
+        let _ = sync_main(other)?
+        put(other, "projects.json", "{}")?
+        let _ = git(other, ["add", "--all"])?
+        let _ = git(other, ["commit", "--quiet", "-m", "Add"])?
+        let _ = git(other, ["push", "--quiet", "origin", "HEAD:main"])?
+        put(work, "README.md", "new\n")?
+        assert deliver(work, base)? == .Raced
+        let again = sync_main(work)?
+        put(work, "README.md", "new\n")?
+        assert deliver(work, again)? == .Published
+        assert git(std.path.join(top, "origin.git"), ["ls-tree", "--name-only", "main"])?.contains("projects.json")
+    }
+}
+
+test "a push refused without main advancing is an error" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let top = t.path().clone()
+        set_up(top)?
+        let work = std.path.join(top, "work")
+        let base = sync_main(work)?
+        // git refuses a push to the branch a repository has checked out, here main.
+        let _ = git(std.path.join(top, "origin.git"), ["config", "core.bare", "false"])?
+        put(work, "README.md", "new\n")?
+        let refused = try deliver(work, base)
+        let .Err(e) = refused else { fail fault("the push was not refused") }
+        assert e.message.starts_with("push failed without main advancing")
+    }
+}
+
+test "a branch that edits the README is caught" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let top = t.path().clone()
+        set_up(top)?
+        let work = std.path.join(top, "work")
+        let _ = sync_main(work)?
+        assert !edits_readme(work, "main")?
+        put(work, "README.md", "by hand\n")?
+        let _ = git(work, ["commit", "--quiet", "-am", "Edit"])?
+        assert edits_readme(work, "main")?
+        let missing = try edits_readme(work, "nowhere")
+        assert missing.is_err()
+    }
+}
+
+test "publishing without charts is an error, and leaves main alone" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("publish")?
+        defer std.test.TempDir.close_quiet(move t)
+        let top = t.path().clone()
+        set_up(top)?
+        let work = std.path.join(top, "work")
+        let base = sync_main(work)?
+        std.sys.Fs.remove(std.path.join(work, "build/charts/a.png"))?
+        put(work, "README.md", "new\n")?
+        let refused = try deliver(work, base)
+        assert refused.is_err()
+        assert git(std.path.join(top, "origin.git"), ["rev-parse", "main"])? == base
+    }
+}
+
+test "lychee's exit code says whether links are broken" {
+    assert broken_links(0)? == 0
+    assert broken_links(2)? == 1
+    let failed = try broken_links(1)
+    assert failed.is_err()
+}

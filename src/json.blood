@@ -1,0 +1,25 @@
+/// Lists and objects of a JSON value, as Vecs.
+namespace awesome
+
+pub struct Member { pub key: str, pub value: std.json.Value }
+
+/// The elements of a JSON array, or none for anything else.
+pub fn elements(v: std.json.Value) -> Option<Vec<std.json.Value>> {
+    if !v.is_array() { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(item) { out.push(item.to_owned()) }
+    }
+    .Some(out)
+}
+
+/// The members of a JSON object in the order written, or none for anything else.
+pub fn members(v: std.json.Value) -> Option<Vec<Member>> {
+    match v {
+        .Object { keys, values } => .Some([Member { key: keys.get(i).clone(), value: values.get(i).clone() } for i in 0..v.len()])
+        _ => .None
+    }
+}
+
+/// A JSON array of `items`.
+pub fn json_list(items: Vec<std.json.Value>) -> std.json.Value { .List(items.items.clone()) }

@@ -1,0 +1,87 @@
+/// Sorts projects.json using the category order defined by its JSON Schema.
+namespace awesome
+
+priv struct SortKey { category: u64, subcategory: u64, folded: str, name: str }
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+/// The schema's enum for a project's `property`, in order.
+priv fn enum_order(schema: std.json.Value, property: str) -> Vec<str> {
+    let at = schema.clone()
+    for key in ["$$defs", "project", "properties", property.clone(), "enum"] {
+        at = at.get(key) ?? return []
+    }
+    [v.as_str() ?? "" for v in elements(at) ?? []]
+}
+
+/// Where `value` falls in `order`; unknown values sort last.
+priv fn rank(order: Vec<str>, value: str) -> u64 {
+    for i in 0..order.len() {
+        if order[i] == value { return i }
+    }
+    std.u64.MAX
+}
+
+priv fn compare_keys(a: SortKey, b: SortKey) -> Ordering {
+    let by_category = a.category.cmp(b.category)
+    if !(by_category is .Equal) { return by_category }
+    let by_subcategory = a.subcategory.cmp(b.subcategory)
+    if !(by_subcategory is .Equal) { return by_subcategory }
+    let by_folded = a.folded.cmp(b.folded)
+    if !(by_folded is .Equal) { return by_folded }
+    a.name.cmp(b.name)
+}
+
+/// `text`, the contents of projects.json, with its projects in order. It works on JSON values
+/// rather than structs, so fields this tool doesn't know about survive the rewrite.
+pub fn sorted_projects(text: str, schema: std.json.Value) -> str fails { Fault } {
+    let data = try { std.json.Value.parse_bytes(text)? } catch { std.json.Bad { .. } => fail fault("parsing projects.json: invalid JSON") }
+    let categories = enum_order(schema, "category")
+    let subcategories = enum_order(schema, "subcategory")
+    let .Some(fields) = members(data) else { fail fault("projects.json is not an object") }
+    let out = std.json.object()
+    let found = false
+    for field in fields {
+        if field.key != "projects" {
+            out.push(field.key, field.value)
+            continue
+        }
+        let .Some(items) = elements(field.value) else { break }
+        found = true
+        let keyed: Vec<(SortKey, std.json.Value)> = []
+        for p in items {
+            let name = text_at(p, "name")
+            let key = SortKey {
+                category: rank(categories, text_at(p, "category"))
+                subcategory: rank(subcategories, text_at(p, "subcategory"))
+                folded: std.text.lower(name)
+                name
+            }
+            keyed.push((key, p.clone()))
+        }
+        keyed.sort_by { a, b => compare_keys(a.0, b.0) }
+        out.push("projects", json_list([k.1.clone() for k in keyed]))
+    }
+    if !found { fail fault("projects.json: `projects` is not an array") }
+    let pretty = try { std.json.format_pretty(out.finish().encode())? } catch { std.json.Bad { .. } => fail fault("formatting projects.json") }
+    "$pretty\n"
+}
+
+fn run_sort(check: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let path = in_root("projects.json")
+    let current = read_file(path)?
+    let expected = sorted_projects(current, read_json("projects.schema.json")?)?
+    if current == expected {
+        print_line("projects.json is sorted.")?
+        return 0
+    }
+    if check {
+        std.sys.Stdio.eprintln("projects.json is not sorted. Run:\n\n    blood run awesome.main -- sort")
+        return 1
+    }
+    write_file(path, std.bytes.of_str(expected))?
+    print_line("Sorted projects.json.")?
+    0
+}

@@ -1,0 +1,228 @@
+/// The badges' look: signed distances to their shapes, and how plastic and glow colour each point.
+/// Adapted from rune-fx's `common.wgsl`, `fill.wgsl` and `glow.wgsl`; see LICENSE.
+///
+/// Lengths are in points, y points down, and colours are linear light.
+namespace badges
+
+@derive(Copy)
+pub struct Vec2 { pub x: f32, pub y: f32 }
+
+@derive(Copy)
+pub struct Vec3 { pub x: f32, pub y: f32, pub z: f32 }
+
+/// Linear light and its coverage, not multiplied together. Light may pass 1: a glow adds more
+/// than it covers.
+@derive(Copy)
+pub struct Light { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }
+
+pub const DARK: Light = Light { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+
+@derive(Copy)
+pub enum Outline {
+    /// Corners rounded by this many points.
+    Rounded(f32)
+    /// Blood's mark: a drop, point up, its tip rounded by this many points.
+    Drop(f32)
+    /// A five-point star, point up, its points rounded by this many points.
+    Star(f32)
+}
+
+@derive(Copy)
+pub struct Shape { pub x: f32, pub y: f32, pub w: f32, pub h: f32, pub outline: Outline }
+
+@derive(Copy)
+pub struct Plastic {
+    pub color: u32
+    pub roughness: f32 = 0.12
+    /// How far the face bulges.
+    pub dome: f32
+    /// How wide the edge's roll-off is, in points.
+    pub bevel: f32
+    /// Where the light comes from, in radians from straight above.
+    pub angle: f32 = -0.5
+}
+
+@derive(Copy)
+pub struct Glow { pub color: u32, pub radius: f32, pub intensity: f32 }
+
+fn clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn larger(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn smaller(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn length(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+fn gauss(x: f32, w: f32) -> f32 { std.f32.exp(-(x * x) / larger(w * w, 1e-6)) }
+/// Linear when dim, approaching 1 when bright, so light keeps its hue instead of clipping.
+fn knee(x: f32) -> f32 { 1.0 - std.f32.exp(-larger(x, 0.0)) }
+
+fn smoothstep(from: f32, to: f32, x: f32) -> f32 {
+    let t = clamp((x - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn normalize(v: Vec3) -> Vec3 {
+    let n = std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    Vec3 { x: v.x / n, y: v.y / n, z: v.z / n }
+}
+
+fn dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// An sRGB hex colour (0xRRGGBB) in linear light.
+fn linear(hex: u32) -> Vec3 {
+    let c = ui.Color.srgb((hex >> 16).to_u8(), (hex >> 8).to_u8(), hex.to_u8(), 1.0)
+    Vec3 { x: c.r, y: c.g, z: c.b }
+}
+
+fn rounded_distance(q: Vec2, half: Vec2, radius: f32) -> f32 {
+    let r = clamp(radius, 0.0, smaller(half.x, half.y))
+    let kx = std.f32.abs(q.x) - half.x + r
+    let ky = std.f32.abs(q.y) - half.y + r
+    length(larger(kx, 0.0), larger(ky, 0.0)) + smaller(larger(kx, ky), 0.0) - r
+}
+
+/// A round body joined to a rounded tip (Inigo Quilez's uneven capsule). Half a point is left for
+/// antialiasing round the edges.
+fn drop_distance(q: Vec2, half: Vec2, tip: f32) -> f32 {
+    let r1 = smaller(half.x, half.y) - 0.5
+    let r2 = clamp(tip, 0.0, r1)
+    let h = larger(2.0 * half.y - 1.0 - r1 - r2, 0.01)
+    // y up, with the body's centre at the origin.
+    let px = std.f32.abs(q.x)
+    let py = 0.0 - q.y - (0.5 + r1 - half.y)
+    let b = (r1 - r2) / h
+    let a = std.f32.sqrt(larger(1.0 - b * b, 0.0))
+    let k = a * py - b * px
+    if k < 0.0 { return length(px, py) - r1 }
+    if k > a * h { return length(px, py - h) - r2 }
+    px * a + py * b - r1
+}
+
+/// Inigo Quilez's five-point star, fitted to `half` and centred in it. Half a point is left for
+/// antialiasing round the tips, which reach the box's edges.
+fn star_distance(q: Vec2, half: Vec2, round: f32) -> f32 {
+    let reach = smaller((half.y - 0.5) / 0.9045, (half.x - 0.5) / 0.9511)
+    let r = larger(reach - round * 1.6, 1.0)
+    let (kx, ky): (f32, f32) = (0.809017, -0.58778524)
+    // y up. The bottom points sit 0.809 of the reach below the centre and the top one a whole
+    // reach above, so the star moves down by half the difference.
+    let x = std.f32.abs(q.x)
+    let y = 0.0955 * reach - q.y
+    let first = 2.0 * larger(kx * x + ky * y, 0.0)
+    x = x - first * kx
+    y = y - first * ky
+    let second = 2.0 * larger(ky * y - kx * x, 0.0)
+    x = std.f32.abs(x + second * kx)
+    y = y - second * ky - r
+    let inner: f32 = 0.47
+    let (bx, by) = (-inner * ky, inner * kx - 1.0)
+    let h = clamp((x * bx + y * by) / (bx * bx + by * by), 0.0, r)
+    let d = length(x - bx * h, y - by * h)
+    (if y * bx - x * by < 0.0 { -d } else { d }) - round
+}
+
+/// Signed distance from `p` to the shape's edge, negative inside.
+pub fn Shape.distance(s: Shape, p: Vec2) -> f32 {
+    let half = Vec2 { x: s.w * 0.5, y: s.h * 0.5 }
+    let q = Vec2 { x: p.x - s.x - half.x, y: p.y - s.y - half.y }
+    match s.outline {
+        .Rounded(radius) => rounded_distance(q, half, radius)
+        .Drop(tip) => drop_distance(q, half, tip)
+        .Star(round) => star_distance(q, half, round)
+    }
+}
+
+/// The direction in which the distance grows fastest.
+fn outward(s: Shape, p: Vec2) -> Vec2 {
+    let e: f32 = 0.35
+    let dx = s.distance(Vec2 { x: p.x + e, y: p.y }) - s.distance(Vec2 { x: p.x - e, y: p.y })
+    let dy = s.distance(Vec2 { x: p.x, y: p.y + e }) - s.distance(Vec2 { x: p.x, y: p.y - e })
+    let n = larger(length(dx, dy), 1e-5)
+    Vec2 { x: dx / n, y: dy / n }
+}
+
+/// How the surface of a domed slab leans at `p`, as a slope, with its edge rolling off in a quarter
+/// round over `bevel` points; `z` is how far onto that edge `p` is, 0 to 1.
+fn slab_tilt(s: Shape, p: Vec2, bevel: f32, dome: f32) -> Vec3 {
+    let out = outward(s, p)
+    let rim = clamp(1.0 + s.distance(p) / larger(bevel, 0.5), 0.0, 0.92)
+    let roll = rim / std.f32.sqrt(1.0 - rim * rim)
+    let qx = (p.x - s.x - s.w * 0.5) / larger(s.w * 0.5, 1.0)
+    let qy = (p.y - s.y - s.h * 0.5) / larger(s.h * 0.5, 1.0)
+    Vec3 { x: out.x * roll + qx * 0.55 * dome * 0.8, y: out.y * roll + qy * dome * 0.8, z: rim }
+}
+
+/// How much of the pixel at `p` the shape covers, with `scale` pixels to a point.
+fn coverage(s: Shape, p: Vec2, scale: f32) -> f32 { clamp(0.5 - s.distance(p) * scale, 0.0, 1.0) }
+
+/// Plastic at `p`: a dielectric under one soft light, 50 degrees up and seen head on, with
+/// `scale` pixels to a point. The base keeps its colour on a flat face, darkens away from the
+/// light and lightens toward white facing it. The highlight is a GGX lobe widened by the light's
+/// size, and grazing angles reflect a faint sky.
+pub fn plastic(s: Shape, m: Plastic, p: Vec2, scale: f32) -> Light {
+    let covered = coverage(s, p, scale)
+    if covered <= 0.0 { return DARK }
+    let tilt = slab_tilt(s, p, m.bevel, m.dome)
+    let n = normalize(Vec3 { x: tilt.x, y: tilt.y, z: 1.0 })
+    let l = Vec3 { x: std.f32.sin(m.angle) * 0.6428, y: std.f32.cos(m.angle) * -0.6428, z: 0.766 }
+    let facing = larger(dot(n, l), 0.0)
+    // 0.4 ambient and 0.6 direct on a flat face.
+    let shade = 0.4 + 0.7833 * facing
+    let whiten = clamp((shade - 1.0) * 0.6, 0.0, 1.0)
+
+    let a = smaller(m.roughness * m.roughness + 0.1, 1.0)
+    let a2 = a * a
+    let h = normalize(Vec3 { x: l.x, y: l.y, z: l.z + 1.0 })
+    let nh = larger(dot(n, h), 0.0)
+    let d = nh * nh * (a2 - 1.0) + 1.0
+    let lobe = a2 / (std.f32.PI * d * d)
+    let fh = 1.0 - h.z
+    let highlight = lobe * (0.04 + 0.96 * fh * fh * fh * fh * fh) * facing * 2.5
+    let fz = 1.0 - clamp(n.z, 0.0, 1.0)
+    let sky = 0.55 + 0.45 * smoothstep(-0.5, 0.5, -n.y)
+    let edge = 0.96 * fz * fz * fz * fz * fz * sky * (1.0 - 0.5 * m.roughness)
+    let shine = knee(highlight + edge)
+
+    let base = linear(m.color)
+    Light {
+        r: shine_over(base.x, shade, whiten, shine)
+        g: shine_over(base.y, shade, whiten, shine)
+        b: shine_over(base.z, shade, whiten, shine)
+        a: covered
+    }
+}
+
+/// One channel of plastic. The shine fills the room left above the base, so it never passes 1.
+fn shine_over(base: f32, shade: f32, whiten: f32, shine: f32) -> f32 {
+    let c = mix(base * smaller(shade, 1.0), 1.0, whiten)
+    c + (1.0 - c) * shine
+}
+
+/// How little of what's behind a glow hides: it mostly adds light.
+const GLOW_COVER: f32 = 0.15
+/// A glow ends this many radii from its shape.
+const GLOW_REACH: f32 = 4.5
+/// The glow's colour beside the shape, where it is hottest.
+const GLOW_CORE: u32 = 0xf4f0ff
+
+/// The light `d` points outside an edge: a tight lobe that carries most of it and a wider one.
+fn bloom(d: f32, radius: f32) -> f32 {
+    let reach = radius * GLOW_REACH
+    (0.65 * gauss(d, radius * 0.35) + 0.35 * gauss(d, radius * 1.2)) * (1.0 - smoothstep(reach * 0.5, reach, d))
+}
+
+/// A soft glow outside the shape.
+pub fn glow(s: Shape, g: Glow, p: Vec2, scale: f32) -> Light {
+    let d = s.distance(p)
+    let o = larger(d, 0.0)
+    let outside = smoothstep(-1.0 / scale, 1.0 / scale, d)
+    let energy = knee(bloom(o, g.radius) * outside * g.intensity * 1.1)
+    if energy <= 0.0 { return DARK }
+    let hot = gauss(o, 0.3 * g.radius) * 0.6 * 0.8
+    let tint = linear(g.color)
+    let core = linear(GLOW_CORE)
+    Light {
+        r: mix(tint.x, core.x, hot) / GLOW_COVER
+        g: mix(tint.y, core.y, hot) / GLOW_COVER
+        b: mix(tint.z, core.z, hot) / GLOW_COVER
+        a: energy * GLOW_COVER
+    }
+}

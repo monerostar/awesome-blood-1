@@ -19,7 +19,7 @@ A curated list of apps, libraries, tools, games and articles for the [Blood prog
 
 To add a project, edit [`projects.json`](projects.json) and open a pull request. `README.md` is generated.
 
-Daily discovery searches GitHub for `package.blood` files, the `blood-lang` topic and mentions of Blood, and lists anything new in a [New Blood projects](https://github.com/neiii/awesome-blood/issues?q=is%3Aissue+is%3Aopen+label%3Anew-projects) issue. Tagging your repository with the `blood-lang` topic is the surest way to be found, here and in GitHub search.
+Tag your repository with the `blood-lang` topic so people can find it in GitHub search.
 
 ## License
 

@@ -1,0 +1,21 @@
+/// `awesome`: generates the README and its charts, sorts and validates the project list, reports
+/// new Blood projects and keeps the issues for those reports. The badge renderer is its own
+/// package, in tools/badges, so that building this needs no UI toolkit.
+Package {
+    name: "awesome"
+    version: "0.1.0"
+    entry: "awesome.main"
+    src: "src"
+    toolchain: "0.0.25"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

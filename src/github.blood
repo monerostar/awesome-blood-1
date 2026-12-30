@@ -1,0 +1,135 @@
+/// A small GitHub client: REST and GraphQL requests, and what project URLs point to.
+namespace awesome
+
+priv const API: str = "https://api.github.com"
+/// Requests in flight at once; GitHub asks clients to keep concurrency low.
+pub const IN_FLIGHT: u64 = 8
+
+/// The subset of `GET /repos/{owner}/{repo}` the tool reads.
+@derive(std.Json)
+pub struct Repository {
+    pub full_name: str
+    pub html_url: str
+    pub description: Option<str>
+    pub stargazers_count: u64
+    pub archived: bool
+    pub fork: bool
+    pub default_branch: str
+    pub pushed_at: Option<str>
+}
+
+/// An API URL from path segments and query pairs, each percent-encoded.
+pub fn api_url(segments: [str], query: [(str, str)]) -> str {
+    let url = API.clone()
+    for s in segments {
+        url.push("/")
+        std.enc.push_percent(mut url, s, .Component)
+    }
+    for i in 0..query.len() {
+        url.push(if i == 0 { "?" } else { "&" })
+        std.enc.push_percent(mut url, query[i].0, .Component)
+        url.push("=")
+        std.enc.push_percent(mut url, query[i].1, .Component)
+    }
+    url
+}
+
+/// A request to the GitHub API, signed with `token` when there is one.
+pub fn api_request(method: http.Method, url: str, token: Option<str>) -> http.ClientRequest fails { Fault } {
+    try {
+        let req = http.ClientRequest.new(method, url)
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", "2022-11-28")?
+            .with_header("User-Agent", "awesome-blood")?
+        if token is .Some(t) { req.with_bearer(t)? } else { req }
+    } catch { _ => fail fault("GITHUB_TOKEN holds characters a header can't") }
+}
+
+/// The body of a successful response, or why there isn't one.
+pub fn body_of(r: Result<http.ClientResponse, http.ClientError>) -> http.ClientResponse fails { Fault } {
+    match r {
+        .Ok(resp) => if resp.is_ok() { resp.clone() } else { fail fault("${resp.url}: status code ${resp.status}") }
+        .Err(e) => fail fault(e.describe())
+    }
+}
+
+pub fn decode_body<T: std.Json>(resp: http.ClientResponse) -> T fails { Fault } {
+    try { resp.json<T>()? } catch { e => fail fault(e.describe()) }
+}
+
+pub fn send(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { Fault } {
+    body_of(try http.Client.execute(req))?
+}
+
+/// JSON text for a GraphQL string literal.
+pub fn graphql_quote(text: str) -> str { std.json.encode<str>(text) }
+
+@derive(std.Json)
+priv struct GraphqlQuery { query: str }
+
+pub fn graphql_request(query: str, token: str) -> http.ClientRequest fails { Fault } {
+    api_request(.Post, "$API/graphql", .Some(token.clone()))?.with_json(GraphqlQuery { query: query.clone() })
+}
+
+/// The `data` of a GraphQL response, or its first error.
+pub fn graphql_data(resp: http.ClientResponse) -> std.json.Value fails { Fault } {
+    let v = try { std.json.Value.parse_bytes(resp.bytes())? } catch { std.json.Bad { .. } => fail fault("GraphQL returned invalid JSON") }
+    if v.get_view("errors") is .Some(errors) {
+        if errors.at_view(0) is .Some(first) {
+            fail fault(if first.get_view("message") is .Some(m) { m.as_str() ?? "GraphQL error" } else { "GraphQL error" })
+        }
+    }
+    let data = v.get("data") ?? fail fault("GraphQL returned no data")
+    if data is .Null { fail fault("GraphQL returned no data") }
+    data
+}
+
+/// Where a project URL points on GitHub.
+@derive(Eq, Show)
+pub struct Target {
+    pub owner: str
+    pub name: str
+    /// The branch of a `/tree/<branch>/...` URL.
+    pub branch: Option<str>
+    /// The directory inside the repository, for apps that live in a larger repository.
+    pub path: Option<str>
+}
+
+/// `owner/name`.
+pub fn Target.repository(t: Target) -> str { "${t.owner}/${t.name}" }
+
+/// `owner/name/path`, for messages.
+pub fn Target.label(t: Target) -> str {
+    if t.path is .Some(p) { "${t.owner}/${t.name}/$p" } else { t.repository() }
+}
+
+pub fn target(url: str) -> Option<Target> {
+    let rest: str = if url.starts_with("https://") { url[8..].clone() } else if url.starts_with("http://") { url[7..].clone() } else { return .None }
+    let slash = rest.find("/") ?? return .None
+    let authority: str = rest[..slash].clone()
+    let host = std.text.ascii_lower_str(authority)
+    if host != "github.com" && host != "www.github.com" { return .None }
+    let path = rest[slash..].clone()
+    for stop in ["?", "#"] {
+        let end = path.find(stop) ?? path.len()
+        path = path[..end].clone()
+    }
+    let parts: Vec<str> = []
+    for s in path.split("/") {
+        if s.is_empty() { continue }
+        let decoded = ""
+        std.enc.push_percent_decode_lossy(mut decoded, s)
+        parts.push(decoded)
+    }
+    if parts.len() < 2 { return .None }
+    let name = parts[1].clone()
+    while name.ends_with(".git") { name = name[..name.len() - 4].clone() }
+    if name.is_empty() { return .None }
+    let branch: Option<str> = .None
+    let inside: Option<str> = .None
+    if parts.len() >= 4 && parts[2] == "tree" {
+        branch = .Some(parts[3].clone())
+        if parts.len() > 4 { inside = .Some(std.text.join(parts.slice(4, parts.len()), "/")) }
+    }
+    .Some(Target { owner: parts[0].clone(), name, branch, path: inside })
+}

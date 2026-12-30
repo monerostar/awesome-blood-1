@@ -1,0 +1,14 @@
+/// `badges`: draws the plastic drop badges and the bar chart sprites with `ui`, on the GPU and
+/// without a window. Separate from the package at the repository root because `ui` links native
+/// code, which the README workflow doesn't need.
+Package {
+    name: "badges"
+    version: "0.1.0"
+    entry: "badges.main"
+    toolchain: "0.0.25"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "image", source: .Blood }
+    ]
+}

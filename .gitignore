@@ -1,7 +1,4 @@
 .DS_Store
 .env
-__pycache__/
-.venv/
 build/
-tools/badges/vendor/
-/target/
+.blood/

@@ -1,0 +1,51 @@
+namespace awesome
+
+/// Runs `report-issue` against a stubbed GitHub and returns the requests it made.
+fn report_with(issues: str, findings: u64) -> Vec<str> {
+    let env = std.sys.EnvMap.from([("GH_TOKEN", "secret"), ("GH_REPO", "ada/list")]) ?? std.sys.EnvMap.empty()
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.Env.Fixed(move env) } {
+        // A 422 says the label exists.
+        http.ClientStubCtrl.on_post("/repos/ada/list/labels", 422, "{}")
+        http.ClientStubCtrl.on_patch("/repos/ada/list/labels/new", 200, "{}")
+        http.ClientStubCtrl.on_get("/repos/ada/list/issues", 200, issues)
+        http.ClientStubCtrl.on_post("/repos/ada/list/issues", 201, "{}")
+        http.ClientStubCtrl.on_patch("/repos/ada/list/issues/7", 200, "{}")
+        http.ClientStubCtrl.on_post("/repos/ada/list/issues/7/comments", 201, "{}")
+        std.sys.write_text("body.md", "hello") ?? ()
+        let status = run_report_issue("new", "Title", "body.md", findings) ?? 9
+        let out: Vec<str> = ["$status"]
+        for r in http.ClientStubCtrl.requests() {
+            let path = r.url.replace("https://api.github.com/repos/ada/list", "")
+            out.push("${r.method} $path")
+        }
+        out
+    }
+}
+
+const SETUP: u64 = 4
+
+test "findings open an issue when none is open, ignoring pull requests" {
+    let made = report_with(r#"[{"number":3,"pull_request":{}}]"#, 2)
+    assert made[0] == "0"
+    assert made.len() == SETUP + 1
+    assert made[SETUP] == "Method.Post /issues"
+}
+
+test "findings update the open issue" {
+    let made = report_with(r#"[{"number":7}]"#, 2)
+    assert made.len() == SETUP + 1
+    assert made[SETUP] == "Method.Patch /issues/7"
+}
+
+test "no findings close the open issue with a comment" {
+    let made = report_with(r#"[{"number":7}]"#, 0)
+    assert made.len() == SETUP + 2
+    assert made[SETUP] == "Method.Post /issues/7/comments"
+    assert made[SETUP + 1] == "Method.Patch /issues/7"
+}
+
+test "no findings and no issue change nothing" {
+    let made = report_with("[]", 0)
+    assert made[0] == "0"
+    assert made.len() == SETUP
+}

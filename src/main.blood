@@ -1,0 +1,82 @@
+/// Maintains awesome-blood: generates the README and its activity charts, sorts and validates the
+/// project list, and discovers repositories that use Blood.
+namespace awesome
+
+/// What stopped a command, as the message to print.
+@derive(Eq, Show)
+pub struct Fault { pub message: str }
+
+pub fn fault(message: str) -> Fault { Fault { message: message.clone() } }
+
+@derive(cli.Command)
+pub enum Command {
+    @cli.Command(help: "Generate README.md and the activity charts from projects.json and GitHub")
+    Readme {
+        @cli.Command(help: "Fail if README.md is not current instead of rewriting it")
+        check: bool,
+    },
+    @cli.Command(help: "Sort projects.json by category, subcategory and name")
+    Sort {
+        @cli.Command(help: "Fail instead of rewriting an unsorted file")
+        check: bool,
+    },
+    @cli.Command(help: "Validate projects.json and ignored.json against their schemas")
+    Validate,
+    @cli.Command(help: "Report repositories that use or mention Blood but are neither listed nor ignored")
+    Discover {
+        @cli.Command(value_name: "FILE", help: "Write the Markdown report here instead of stdout")
+        output: Option<str>,
+    },
+    @cli.Command(help: "Open, update or close the issue that carries a report")
+    ReportIssue {
+        @cli.Command(positional: true, help: "The label that identifies the issue")
+        label: str,
+        @cli.Command(positional: true, help: "The issue's title")
+        title: str,
+        @cli.Command(positional: true, help: "The file holding the issue's body")
+        body: str,
+        @cli.Command(positional: true, help: "How many findings the report has; 0 closes the issue")
+        findings: u64,
+    },
+    @cli.Command(help: "Open, update or close the broken-links issue from a lychee run")
+    ReportLinks {
+        @cli.Command(positional: true, help: "The file lychee wrote")
+        body: str,
+        @cli.Command(positional: true, help: "lychee's exit code")
+        exit_code: u64,
+    },
+    @cli.Command(help: "Generate, commit and push README.md and its charts, in GitHub Actions")
+    Publish,
+    @cli.Command(help: "Fail if this branch edits the generated README.md")
+    CheckReadmeUntouched {
+        @cli.Command(positional: true, help: "The branch it will merge into")
+        base: str,
+    },
+}
+
+/// Maintains awesome-blood.
+@derive(cli.Command)
+pub struct Cli { command: Command }
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, http.Client.Redirects(http.RedirectConfig {}) } {
+        cli.run_as<Cli>("awesome", "") { c =>
+            try { run(c.command)? } catch {
+                Fault { message } => { std.sys.Stdio.eprintln("error: $message"); 1 }
+            }
+        }
+    }
+}
+
+fn run(command: Command) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Fault } {
+    match command {
+        .Readme { check } => run_readme(check)?
+        .Sort { check } => run_sort(check)?
+        .Validate => run_validate()?
+        .Discover { output } => run_discover(output)?
+        .ReportIssue { label, title, body, findings } => run_report_issue(label, title, body, findings)?
+        .ReportLinks { body, exit_code } => run_report_issue("broken-links", "Broken links", body, broken_links(exit_code)?)?
+        .Publish => run_publish()?
+        .CheckReadmeUntouched { base } => run_check_readme_untouched(base)?
+    }
+}

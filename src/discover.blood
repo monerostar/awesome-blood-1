@@ -1,0 +1,331 @@
+/// Reports GitHub repositories that use or mention Blood but are neither listed nor ignored.
+///
+/// Every Blood package has a `package.blood` manifest, which is the strongest signal. Repository
+/// topics and descriptions, loose `.blood` source and mentions of Blood catch the rest. Each signal
+/// is one entry in `signals`, strongest first. GitHub throttles code search heavily, so a signal
+/// that fails is reported and skipped instead of discarding what the others found.
+namespace awesome
+
+@derive(Copy, Eq)
+priv enum Search { Code, Repositories }
+
+priv struct Signal {
+    /// How the report describes a match.
+    label: str
+    /// Whether a match means the repository uses Blood, rather than only mentioning it.
+    uses_blood: bool
+    search: Search
+    query: str
+    /// How many result pages to read.
+    pages: u64 = MAX_PAGES
+}
+
+priv fn signals() -> Vec<Signal> {
+    [
+        Signal { label: "Blood package", uses_blood: true, search: .Code, query: "filename:package.blood -repo:anomalyco/blood" },
+        Signal { label: "topic `blood-lang`", uses_blood: true, search: .Repositories, query: "topic:blood-lang" },
+        Signal { label: "topic `bloodlang`", uses_blood: true, search: .Repositories, query: "topic:bloodlang" },
+        Signal { label: "topic `blood-language`", uses_blood: true, search: .Repositories, query: "topic:blood-language" },
+        // Blood was announced on 2026-12-12; the date leaves out older uses of the phrase.
+        Signal { label: "described as written in Blood", uses_blood: true, search: .Repositories, query: "\"written in blood\" in:description created:>=2026-12-12" },
+        // The broad searches leave out Anomaly's own repositories, whose thousands of matches would
+        // use up the rate limit; the manifest search still finds those.
+        // `.blood` is also used by Doom mods and other data files; requiring `fn` leaves Blood source.
+        Signal { label: "Blood source", uses_blood: true, search: .Code, query: "fn extension:blood -user:anomalyco -repo:jkindrix/blood", pages: 3 },
+        Signal { label: "mentions `anomalyco/blood`", uses_blood: false, search: .Code, query: "\"anomalyco/blood\" -user:anomalyco", pages: 3 },
+        Signal { label: "mentions `blood-lang.org`", uses_blood: false, search: .Code, query: "\"blood-lang.org\" -user:anomalyco", pages: 3 },
+    ]
+}
+
+/// Blood itself, never a candidate.
+priv const UPSTREAM: str = "anomalyco/blood"
+priv const PAGE_SIZE: u64 = 100
+/// The search API returns at most 1,000 results per query.
+priv const MAX_PAGES: u64 = 10
+/// Code search allows 10 requests a minute, repository search 30.
+priv const CODE_DELAY_S: u64 = 7
+priv const REPOSITORY_DELAY_S: u64 = 3
+/// The workflow token is sometimes throttled even on its first request, so wait out rate limits
+/// instead of failing the run.
+priv const SEARCH_ATTEMPTS: u64 = 5
+priv const MAX_WAIT_S: f64 = 120.0
+/// Matched files listed per repository and signal before the rest are counted.
+priv const FILES_SHOWN: u64 = 2
+/// Repositories listed per section; GitHub rejects issue bodies over 65,536 characters.
+priv const USING_SHOWN: u64 = 60
+priv const MENTIONING_SHOWN: u64 = 25
+
+@derive(std.Json)
+priv struct CodePage { total_count: u64, items: Vec<CodeHit> }
+
+@derive(std.Json)
+priv struct CodeHit { path: str, html_url: str, repository: HitRepository }
+
+@derive(std.Json)
+priv struct HitRepository { full_name: str }
+
+@derive(std.Json)
+priv struct RepositoryPage { total_count: u64, items: Vec<HitRepository> }
+
+@derive(Eq, Ord)
+pub struct MatchedFile { pub path: str, pub url: str }
+
+/// How a repository matched one signal; no files for a repository search.
+pub struct Match { pub label: str, pub uses_blood: bool, pub files: Vec<MatchedFile> }
+
+/// Every candidate repository and what it matched.
+priv struct Found { by_name: Map<str, Vec<Match>> }
+
+priv fn Found.add(mut f: Found, repository: str, signal: Signal, file: Option<MatchedFile>) {
+    let matches = f.by_name.remove(repository) ?? []
+    let at = matches.len()
+    for i in 0..matches.len() {
+        if matches[i].label == signal.label { at = i }
+    }
+    if at == matches.len() { matches.push(Match { label: signal.label.clone(), uses_blood: signal.uses_blood, files: [] }) }
+    if file is .Some(hit) {
+        if !matches[at].files.contains(hit) { matches[at].files.push(hit.clone()) }
+    }
+    f.by_name.insert(repository.clone(), matches)
+}
+
+/// Spaces requests out to stay under the search rate limits.
+@derive(Copy)
+priv struct Pacer { last_ns: Option<u64> = .None }
+
+priv fn Pacer.wait(mut p: Pacer, delay_s: u64) needs { std.sys.Clock } {
+    if p.last_ns is .Some(last) {
+        let elapsed = std.sys.Clock.now() - last
+        let delay = delay_s * 1_000_000_000
+        if elapsed < delay { std.sys.Clock.sleep(std.time.nanos(delay - elapsed)) }
+    }
+    p.last_ns = .Some(std.sys.Clock.now())
+}
+
+/// Seconds to wait after a 403 or 429 before trying again. GitHub often asks for a second or two
+/// while the limit still holds, so back off regardless.
+pub fn rate_limit_wait(resp: http.ClientResponse, attempt: u64, now_s: f64) -> Option<f64> {
+    if resp.status != 403 && resp.status != 429 { return .None }
+    let backoff: f64 = 10.0
+    for _ in 0..attempt { backoff = backoff * 2.0 }
+    let asked = header_number(resp, "Retry-After")
+    if asked is .None && resp.header("X-RateLimit-Remaining") == .Some("0") {
+        if header_number(resp, "X-RateLimit-Reset") is .Some(reset) { asked = .Some(reset - now_s + 1.0) }
+    }
+    let wait = asked ?? backoff
+    if wait < backoff { wait = backoff }
+    .Some(if wait > MAX_WAIT_S { MAX_WAIT_S } else { wait })
+}
+
+priv fn header_number(resp: http.ClientResponse, name: str) -> Option<f64> {
+    let text = resp.header(name) ?? return .None
+    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn search_page(mut pacer: Pacer, signal: Signal, page: u64, token: str) -> http.ClientResponse needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let (kind, delay) = match signal.search {
+        .Code => ("code", CODE_DELAY_S)
+        .Repositories => ("repositories", REPOSITORY_DELAY_S)
+    }
+    let req = api_request(.Get, api_url(["search", kind], [("q", signal.query.clone()), ("per_page", "$PAGE_SIZE"), ("page", "$page")]), .Some(token.clone()))?
+    for attempt in 0..SEARCH_ATTEMPTS {
+        pacer.wait(delay)
+        let answer = try http.Client.execute(req)
+        if attempt + 1 < SEARCH_ATTEMPTS && answer is .Ok(resp) {
+            let now_s = std.sys.Clock.wall().ns.to_f64() / 1e9
+            if rate_limit_wait(resp, attempt, now_s) is .Some(wait) {
+                std.sys.Stdio.eprintln("Rate limited on `${signal.query}` page $page (status ${resp.status}); retrying in ${wait.to_u64()}s.")
+                std.sys.Clock.sleep(std.time.seconds(wait.to_i64()))
+                continue
+            }
+        }
+        return body_of(answer)?
+    }
+    fail fault("rate limited on `${signal.query}`")
+}
+
+priv fn search_signal(mut pacer: Pacer, signal: Signal, token: str, mut found: Found) needs { http.Client, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    for page in 1..=signal.pages {
+        let resp = search_page(mut pacer, signal, page, token)?
+        let (count, total) = match signal.search {
+            .Code => {
+                let hits = decode_body<CodePage>(resp)?
+                for hit in hits.items {
+                    // `filename:` also matches longer names, such as `ass.package.blood.json`.
+                    let manifest = hit.path == "package.blood" || hit.path.ends_with("/package.blood")
+                    if signal.query.starts_with("filename:package.blood") && !manifest { continue }
+                    found.add(hit.repository.full_name, signal, .Some(MatchedFile { path: hit.path.clone(), url: hit.html_url.clone() }))
+                }
+                (hits.items.len(), hits.total_count)
+            }
+            .Repositories => {
+                let hits = decode_body<RepositoryPage>(resp)?
+                for hit in hits.items { found.add(hit.full_name, signal, .None) }
+                (hits.items.len(), hits.total_count)
+            }
+        }
+        if count < PAGE_SIZE { return }
+        if page == signal.pages && total > page * PAGE_SIZE {
+            std.sys.Stdio.eprintln("warning: read ${page * PAGE_SIZE} of $total results for `${signal.query}`; some repositories may be missed.")
+        }
+    }
+}
+
+/// Runs every signal into `found`, and returns the labels of those that failed.
+priv fn search_all(token: str, mut found: Found) -> Vec<str> needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let pacer = Pacer {}
+    let retry: Vec<Signal> = []
+    for signal in signals() {
+        try { search_signal(mut pacer, signal, token, mut found)? } catch {
+            Fault { message } => {
+                std.sys.Stdio.eprintln("Search failed for ${signal.label}: $message; trying again after the others.")
+                retry.push(signal.clone())
+            }
+        }
+    }
+    // A rate limit that outlasts one signal's attempts has often lifted by the time the rest finish.
+    let failed: Vec<str> = []
+    for signal in retry {
+        try { search_signal(mut pacer, signal, token, mut found)? } catch {
+            Fault { message } => {
+                // Shown as an annotation on the workflow run.
+                std.sys.Stdio.eprintln("::warning::Search failed for ${signal.label}: $message")
+                failed.push(signal.label.clone())
+            }
+        }
+    }
+    failed
+}
+
+@derive(std.Json)
+priv struct Ignored { repositories: Vec<IgnoredEntry> }
+
+@derive(std.Json)
+priv struct IgnoredEntry { repository: str }
+
+/// Listed and ignored repositories, in lower case.
+priv fn known_repositories() -> Set<str> needs { std.sys.Fs } fails { Fault } {
+    let known: Set<str> = Set.new()
+    let _ = known.insert(UPSTREAM.clone())
+    for entry in read_json_as<Ignored>("ignored.json")?.repositories { let _ = known.insert(std.text.lower(entry.repository)) }
+    for p in read_json_as<Projects>("projects.json")?.projects {
+        if target(p.url) is .Some(t) { let _ = known.insert(std.text.lower(t.repository())) }
+    }
+    known
+}
+
+pub struct Candidate { pub repo: Repository, pub matches: Vec<Match> }
+
+priv fn escape_cell(text: str) -> str { text.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ") }
+
+priv fn describe_matches(matches: Vec<Match>) -> str {
+    let ordered = matches.clone()
+    ordered.sort_by { a, b => a.label.cmp(b.label) }
+    let parts: Vec<str> = []
+    for m in ordered {
+        if m.files.is_empty() {
+            parts.push(m.label.clone())
+            continue
+        }
+        let sorted = m.files.clone()
+        sorted.sort()
+        let files: Vec<str> = []
+        for i in 0..sorted.len() {
+            if i == FILES_SHOWN {
+                files.push("${sorted.len() - FILES_SHOWN} more")
+                break
+            }
+            files.push("[`${escape_cell(sorted[i].path)}`](${sorted[i].url})")
+        }
+        parts.push("${m.label}: ${std.text.join(files, ", ")}")
+    }
+    std.text.join(parts, "<br>")
+}
+
+priv fn push_table(mut report: str, candidates: Vec<Candidate>, shown: u64) {
+    report.push("| Repository | Stars | Last push | Description | Matched |\n| --- | ---: | --- | --- | --- |\n")
+    for i in 0..candidates.len() {
+        if i == shown {
+            report.push("\n${candidates.len() - shown} more not shown.\n")
+            break
+        }
+        let repo = candidates[i].repo
+        let pushed = repo.pushed_at.clone() ?? ""
+        if pushed.len() > 10 { pushed = pushed[..10].clone() }
+        report.push("| [${repo.full_name}](${repo.html_url}) | ${repo.stargazers_count} | $pushed | ${escape_cell(repo.description ?? "")} | ${describe_matches(candidates[i].matches)} |\n")
+    }
+}
+
+pub fn render_report(found: Vec<Candidate>, failed: Vec<str>) -> str {
+    let report = "Repositories that use or mention Blood but are in neither `projects.json` nor `ignored.json`. Updated daily by `.github/workflows/discover.yml`.\n\nFor each one, add it to `projects.json` or record why it is left out in `ignored.json`; either way it stops appearing here.\n"
+    if !failed.is_empty() {
+        report.push("\n> [!WARNING]\n> This report is incomplete. These searches failed: ${std.text.join(failed, ", ")}.\n")
+    }
+    let using = found.filter { c => c.matches.any({ m => m.uses_blood }) }
+    let mentioning = found.filter { c => !c.matches.any({ m => m.uses_blood }) }
+    if !using.is_empty() {
+        report.push("\n## Uses Blood (${using.len()})\n\n")
+        push_table(mut report, using, USING_SHOWN)
+    }
+    if !mentioning.is_empty() {
+        report.push("\n<details>\n<summary>Only mentions Blood (${mentioning.len()})</summary>\n\n")
+        push_table(mut report, mentioning, MENTIONING_SHOWN)
+        report.push("\n</details>\n")
+    }
+    report
+}
+
+/// Appends `text` to the file at `path`.
+priv fn append_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close(move fd)?
+    wrote?
+}
+
+fn run_discover(output: Option<str>) -> u8 needs { http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let secret = token() ?? fail fault("GITHUB_TOKEN is required: the code search API rejects anonymous requests.")
+    let known = known_repositories()?
+    let searched = Found { by_name: Map.new() }
+    let failed = search_all(secret, mut searched)
+    // An empty report closes the discovery issue, so never write one from failed searches.
+    if !failed.is_empty() && searched.by_name.len() == 0 { fail fault("no search returned results") }
+
+    let names = [n.clone() for n in searched.by_name.keys_view() if !known.contains(std.text.lower(n))]
+    let requests: Vec<http.ClientRequest> = []
+    for name in names {
+        let slash = name.find("/") ?? 0
+        requests.push(api_request(.Get, api_url(["repos", name[..slash].clone(), name[slash + 1..].clone()], []), .Some(secret.clone()))?)
+    }
+    let answers = http.Client.execute_all(requests, IN_FLIGHT)
+    let found: Vec<Candidate> = []
+    for i in 0..names.len() {
+        let repo = try { decode_body<Repository>(body_of(answers[i])?)? } catch {
+            Fault { message } => {
+                std.sys.Stdio.eprintln("warning: skipping ${names[i]}: $message")
+                continue
+            }
+        }
+        // Renamed repositories resolve to their canonical name, which may be listed.
+        if !known.contains(std.text.lower(repo.full_name)) && !repo.fork && !repo.archived {
+            found.push(Candidate { repo, matches: searched.by_name.lookup(names[i]) ?? [] })
+        }
+    }
+    found.sort_by { a, b =>
+        let by_stars = b.repo.stargazers_count.cmp(a.repo.stargazers_count)
+        if by_stars is .Equal { std.text.lower(a.repo.full_name).cmp(std.text.lower(b.repo.full_name)) } else { by_stars }
+    }
+    if !failed.is_empty() && found.is_empty() { fail fault("some searches failed and the rest found nothing new") }
+
+    let report = render_report(found, failed)
+    if output is .Some(path) {
+        write_file(path, std.bytes.of_str(report))?
+    } else {
+        print_line(report.trim_end())?
+    }
+    if std.sys.Env.var("GITHUB_OUTPUT") is .Some(path) {
+        try { append_file(path, "count=${found.len()}\n")? } catch { std.sys.IoError { kind, .. } => fail fault("writing GITHUB_OUTPUT: $kind") }
+    }
+    std.sys.Stdio.eprintln("Found ${found.len()} new candidate(s).")
+    0
+}

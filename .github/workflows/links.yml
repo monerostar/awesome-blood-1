@@ -21,6 +21,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v7
 
+      - name: Set up awesome
+        uses: ./.github/actions/awesome
+
       - name: Check project and image links
         id: lychee
         uses: lycheeverse/lychee-action@v2
@@ -34,12 +37,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          EXIT_CODE: ${{ steps.lychee.outputs.exit_code }}
-        run: |
-          # lychee exits 2 when links are broken; anything else non-zero is its own failure.
-          case "$EXIT_CODE" in
-            0) findings=0 ;;
-            2) findings=1 ;;
-            *) echo "::error::lychee failed with exit code $EXIT_CODE"; exit 1 ;;
-          esac
-          .github/scripts/report-issue.sh broken-links "Broken links" links.md "$findings"
+        run: awesome report-links links.md "${{ steps.lychee.outputs.exit_code }}"
