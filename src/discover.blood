@@ -257,7 +257,7 @@ priv fn push_table(mut report: str, candidates: Vec<Candidate>, shown: u64) {
 }
 
 pub fn render_report(found: Vec<Candidate>, failed: Vec<str>) -> str {
-    let report = "Repositories that use or mention Blood but are in neither `projects.json` nor `ignored.json`. Updated daily by `.github/workflows/discover.yml`.\n\nFor each one, add it to `projects.json` or record why it is left out in `ignored.json`; either way it stops appearing here.\n"
+    let report = "Repositories that use or mention Blood but are in neither `projects.json` nor `ignored.json`.\n\nFor each one, add it to `projects.json` or record why it is left out in `ignored.json`; either way it stops appearing here.\n"
     if !failed.is_empty() {
         report.push("\n> [!WARNING]\n> This report is incomplete. These searches failed: ${std.text.join(failed, ", ")}.\n")
     }
