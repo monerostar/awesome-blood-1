@@ -19,6 +19,11 @@ runs:
       if: steps.cache.outputs.cache-hit != 'true'
       uses: anomalyco/blood/.github/actions/setup-blood@v0.0.25
 
+    - name: Fetch the packages package.lock pins
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: blood pkg fetch
+
     - name: Build awesome
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash

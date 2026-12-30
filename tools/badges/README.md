@@ -7,6 +7,7 @@ sprites on a plain CPU.
 
 ```sh
 cd tools/badges
+blood pkg fetch
 blood run badges.main
 ```
 
